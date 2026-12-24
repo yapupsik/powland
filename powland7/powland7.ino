@@ -1,9 +1,17 @@
 /*********
-  powland7 — управление инвертором Voltronic PI30 (Powland) ПО ЧАСAM + веб-формы
-  Основа: voltronic/solar_voltronic_rtc/solar_voltronic_rtc.ino v1.7 (2026-12-18),
-  скопирован в новый проект powland7 без изменения логики.
+  powland7 — управление инвертором POWLAND ISolar-SMS (JSDSolar/ICAura Modbus) ПО ЧАСAM + веб-формы
+  Основа: voltronic/solar_voltronic_rtc v1.7 (логика часов/AP/очередей сохранена),
+  протокольный слой заменён на Modbus RTU (док: github.com/pr0ma/icaura,
+  INV-ModbusV1.20.xlsx — тот же класс инверторов, что POWLAND ISolar-SMS).
 
   ================== ЛОГ ИЗМЕНЕНИЙ ==================
+  v2.0 2026-12-24 21:00 — СМЕНА ПРОТОКОЛА: Voltronic ASCII (2400 бод) ->
+      Modbus RTU (JSDSolar/ICAura-класс). 9600 8N1, slave=1; чтение 0x03, запись 0x10.
+      DAY   = reg4102=0 (GPB) + reg4104=0 (PNG) + reg4105=2A;
+      NIGHT = reg4102=1 (PGB) + reg4104=1 (OPV) + reg4105=40A; сверка — те же
+      регистры одним блоком 0x4102 x4; статус — WF_Simplify (сеть 80, нагрузка 93,
+      АКБ V 128, ток 129, SOC 132); поле команды — "r|w <адрес> [значения]" hex.
+
   v1.9 2026-12-24 20:50 — powland7 пересобран на базе solar_voltronic_rtc v1.7
       (самый свежий voltronic-скаetch): DS1307/NTP/ручные часы, авто-контроль
       QPIRI каждые 5 мин, PCP_INVERTED (Fanus), MUCHGC больше не меняется в
@@ -119,8 +127,9 @@
 #include <ESPAsyncWebServer.h>   // асинхронный веб-сервер (не блокирует loop)
 #include <EEPROM.h>              // хранение STA-учётки в flash
 
-// ---------------- UART к инвертору Voltronic PI30 ----------------
-// Voltronic PI30: ASCII-протокол, 2400 бод 8N1 (скорость фиксирована протоколом).
+// ---------------- UART к инвертору (Modbus RTU, JSDSolar/ICAura-класс) ----------------
+// POWLAND ISolar-SMS: Modbus RTU 9600 8N1, slave=1; чтение 0x03, запись 0x10.
+// Док: ICAura INV-ModbusV1.20.xlsx (github.com/pr0ma/icaura).
 #ifdef ESP32
   // ESP32: отдельный SoftwareSerial для инвертора + отдельный лог-порт Serial.
   #define SS_RX 3        // GPIO3  -> TX преобразователя MAX3232 (проверенная обвязка)
@@ -160,9 +169,11 @@ static volatile bool gDbg = true;
   #define DBG_PRINTLN(x)   do {} while (0)
 #endif
 
-#define FW_VERSION "1.7"
+#define FW_VERSION "2.0"
 
-const long INV_BAUD = 2400;   // скорость обмена с PI30 — фиксирована протоколом
+// Modbus RTU: скорость и адрес slave — как у ICAura/JSDSolar (Growatt тоже 9600/1)
+const long INV_BAUD = 9600;
+#define MODBUS_SLAVE 1
 
 #ifndef LED_BUILTIN
   #define LED_BUILTIN 2
@@ -174,19 +185,12 @@ const long INV_BAUD = 2400;   // скорость обмена с PI30 — фи�
 #define DAY_HOUR_START   6
 #define NIGHT_HOUR_START 22
 
-// Период контроля (v1.5): каждые 5 мин читаем QPIRI и сверяем [16]=POP, [17]=PCP,
-// [13]=MUCHGC с нормой времени; при несоответствии — ОДНА попытка переключения.
+// Период контроля: каждые 5 мин читаем WF_UserSet (4102/4104/4105) и сверяем
+// с нормой времени; при несоответствии — ОДНА попытка переключения.
 #define CHECK_INTERVAL_MS 300000UL
 
-// ---------------- Fanus: инверсия кодов PCP (v1.6) ----------------
-// У инвертора Fanus коды меню PCP работают наоборот относительно PI30:
-// PCP02 ведёт себя как OSO (заряд только от солнца), PCP03 — как SNU (сеть+солнце).
-// При стандартных кодах такой инвертор получает перепутанные режимы (ночью = OSO).
-// Для сборки под Fanus поставь PCP_INVERTED в 1: applyScenario() пошлёт
-// инвертированные PCP-команды, а checkDayNightByTime() будет ждать соответствующих
-// значений [17]. POP и MUCHGC инверсией не затронуты (на Fanus проверен только PCP).
-#define PCP_INVERTED 1   // 0 = PI30 (стандарт: DAY=PCP03/OSO, NIGHT=PCP02/SNU)
-                         // 1 = Fanus (коды наоборот: DAY=PCP02, NIGHT=PCP03)
+// v2.0: флаг PCP_INVERTED (Fanus) УБРАН — Modbus JSDSolar/ICAura использует
+// коды приоритетов 4102/4104; инверсия кодов не требуется.
 
 // ---------------- веб-очереди команд ----------------
 // Обработчики веб-сервера могут исполняться в контексте SYS, где долгие операции
@@ -198,11 +202,11 @@ static String gLastInvRaw = "";
 static String gLastInvRawAt = "";
 uint32_t gScenarioResultMs = 0;
 
-volatile bool gStatusPending = false;   // запрос QPIGS из веб
+volatile bool gStatusPending = false;   // запрос WF_Simplify-телеметрии из веб
 String gStatusResult = "";
 uint32_t gStatusResultMs = 0;
 String gRawCmdPending = "";             // непустой = поставлен в очередь текстовая команда
-String gMuchgcPending = "";             // непустой = в очереди "MUCHGCxxx" (макс. ток заряда от сети)
+String gMuchgcPending = "";             // непустой = в очереди "w 4105 <амперы>" (AC charge current)
 String gMuchgcResult = "";              // результат последней установки — показывается до следующей смены
 volatile bool gCheckPending = false;    // принудительный цикл проверки (?chk=1)
 // флаги удачного переключения (сутки года, когда применено успешно)
@@ -239,7 +243,7 @@ AsyncWebServer server(80);
 const char* PARAM_DAY    = "day";
 const char* PARAM_NIGHT  = "night";
 const char* PARAM_RAWCMD = "rawcmd";
-const char* PARAM_MUCHGC = "muchgc";    // макс. ток заряда от сети (амперы, п.11)
+const char* PARAM_MUCHGC = "muchgc";    // AC charging current (амперы, reg 4105)
 const char* PARAM_HOUR   = "hour";
 const char* PARAM_MINUTE = "minute";
 
@@ -304,43 +308,65 @@ static String uptimeStr() {
   return String(buf);
 }
 
-// ================= VOLTRONIC PI30: ПРОТОКОЛ ОБМЕНА (ASCII) =================
-// Кадр команды: <CMD-ascii> + CRC_hi + CRC_lo + 0x0D.
-// Ответ записи: "(ACK..." / "(NAK..."; ответ чтения: "(" + payload + CRC(2) + 0x0D.
-// CRC-16/XMODEM (полином 0x1021, начальное значение 0); "костыль" Voltronic:
-// байты CRC, равные 0x0A/0x0D/0x28, инкрементируются на +1.
+// ================= MODBUS RTU: ПРОТОКОЛ ОБМЕНА (JSDSolar/ICAura-класс) =================
+// Кадр чтения:   slave + 0x03 + addr_hi + addr_lo + cnt_hi + cnt_lo + CRC_lo + CRC_hi
+// Кадр записи:   slave + 0x10 + addr_hi + addr_lo + cnt_hi + cnt_lo + N + data(2N) + CRC_lo + CRC_hi
+// Ответ чтения:  slave + 0x03 + byteCount(2N) + data(2N) + CRC_lo + CRC_hi
+// Ответ записи:  slave + 0x10 + addr(2) + cnt(2) + CRC (эхо, 8 байт)
+// Ошибка:        slave + (fn|0x80) + exception code + CRC (5 байт)
+// CRC-16/MODBUS (полином 0x8005, начальное 0xFFFF), в кадре — lo, затем hi.
 
-#define RESPONSE_BUFFER_MAX 480     // максимум длины принимаемого ответа (QPIRI ~98 б)
-#define MAX_CMD_LEN 16              // самая длинная команда протокола: MNCHGC030 (9) + запас
+#define RESPONSE_BUFFER_MAX 480     // максимум длины принимаемого ответа
+#define MAX_REG_CNT 16              // максимум регистров за один запрос
 
-// CRC-16/XMODEM по ASCII-команде + "костыль" Voltronic.
-static void getVoltronicCRC(const char* cmd, uint8_t* crcOut) {
-  uint16_t crc = 0x0000;
-  for (size_t i = 0; cmd[i]; i++) {
-    crc ^= ((uint16_t)(uint8_t)cmd[i] << 8);
-    for (uint8_t j = 0; j < 8; j++) {
-      if (crc & 0x8000) crc = (crc << 1) ^ 0x1021;
-      else              crc <<= 1;
-    }
+// CRC-16/MODBUS: полином 0x8005 (reflected 0xA001), начальное 0xFFFF.
+static uint16_t modbusCRC(const uint8_t* d, size_t n) {
+  uint16_t crc = 0xFFFF;
+  for (size_t i = 0; i < n; i++) {
+    crc ^= d[i];
+    for (uint8_t j = 0; j < 8; j++) crc = (crc & 1) ? ((crc >> 1) ^ 0xA001) : (crc >> 1);
   }
-  crcOut[0] = (crc >> 8) & 0xFF;    // старший байт первым (порядок в кадре)
-  crcOut[1] = crc & 0xFF;
-  if (crcOut[0] == 0x0A || crcOut[0] == 0x0D || crcOut[0] == 0x28) crcOut[0]++;
-  if (crcOut[1] == 0x0A || crcOut[1] == 0x0D || crcOut[1] == 0x28) crcOut[1]++;
+  return crc;
 }
 
-// Собирает полный кадр в pkt[]: команда + CRC_hi + CRC_lo + 0x0D.
-// Возвращает длину кадра или 0 (команда слишком длинная).
-static size_t buildCommand(const char* cmd, uint8_t* pkt, size_t maxLen) {
-  size_t cmdLen = strlen(cmd);
-  if (cmdLen == 0 || cmdLen + 3 > maxLen) return 0;
-  memcpy(pkt, cmd, cmdLen);
-  uint8_t crc[2];
-  getVoltronicCRC(cmd, crc);
-  pkt[cmdLen]     = crc[0];
-  pkt[cmdLen + 1] = crc[1];
-  pkt[cmdLen + 2] = 0x0D;
-  return cmdLen + 3;
+// Собирает кадр чтения (0x03): slave, addr, count. Возвращает длину (8).
+static size_t buildReadFrame(uint16_t addr, uint16_t cnt, uint8_t* pkt) {
+  pkt[0] = MODBUS_SLAVE; pkt[1] = 0x03;
+  pkt[2] = addr >> 8;    pkt[3] = addr & 0xFF;
+  pkt[4] = cnt >> 8;     pkt[5] = cnt & 0xFF;
+  uint16_t crc = modbusCRC(pkt, 6);
+  pkt[6] = crc & 0xFF;   pkt[7] = crc >> 8;   // CRC lo, hi
+  return 8;
+}
+
+// Собирает кадр записи (0x10): slave, addr, values[]. Возвращает длину или 0.
+static size_t buildWriteFrame(uint16_t addr, const uint16_t* vals, size_t n, uint8_t* pkt) {
+  if (n == 0 || n > MAX_REG_CNT) return 0;
+  size_t need = 7 + 2 * n;
+  if (need > RESPONSE_BUFFER_MAX) return 0;
+  pkt[0] = MODBUS_SLAVE; pkt[1] = 0x10;
+  pkt[2] = addr >> 8;    pkt[3] = addr & 0xFF;
+  pkt[4] = n >> 8;       pkt[5] = n & 0xFF;
+  pkt[6] = (uint8_t)(2 * n);
+  for (size_t i = 0; i < n; i++) { pkt[7 + 2*i] = vals[i] >> 8; pkt[8 + 2*i] = vals[i] & 0xFF; }
+  uint16_t crc = modbusCRC(pkt, need - 2);
+  pkt[need - 2] = crc & 0xFF; pkt[need - 1] = crc >> 8;
+  return need;
+}
+
+// Разбирает ответ чтения (0x03) в значения регистров int16. Возвращает число
+// регистров или -1 (кадр не является ответом чтения / exception).
+static int parseReadReply(const uint8_t* buf, size_t n, int16_t* out, size_t maxOut) {
+  if (n < 5 || buf[0] != MODBUS_SLAVE) return -1;
+  uint16_t crcCalc = modbusCRC(buf, n - 2);
+  if ((buf[n-2] | ((uint16_t)buf[n-1] << 8)) != crcCalc) return -1;   // CRC не сошёлся
+  if (buf[1] & 0x80) { DBG_PRINTF("[inv] MODBUS exception %02X\n", buf[1]); return -1; }
+  if (buf[1] != 0x03) return -1;
+  size_t cnt = buf[2] / 2;
+  if (3 + buf[2] + 2 != n || cnt > maxOut) return -1;
+  for (size_t i = 0; i < cnt; i++)
+    out[i] = (int16_t)((buf[3 + 2*i] << 8) | buf[4 + 2*i]);   // big-endian
+  return (int)cnt;
 }
 
 // Пауза с периодическим кормлением watchdog и yield — долгие ожидания
@@ -358,18 +384,17 @@ static void safeDelay(uint32_t ms) {
   }
 }
 
-// Вычитывает ВЕСЬ ответ инвертора из UART в buf[].
-// EARLY_GAP_MS = 2000 — ранний выход по тишине после последнего байта;
-// TOTAL_WINDOW_MS = 5000 — жёсткое окно (проверенные значения для QPIRI/QPIGS).
-// Возвращает число принятых байт (0 = TIMEOUT).
+// Вычитывает ответ инвертора из UART в buf[] до паузы тишины.
+// GAP_MS = 60 — конец кадра Modbus; MAX_WINDOW_MS = 3500 — жёсткое окно
+// (док: таймаут ответа устройства 3 с). Возвращает число байт (0 = TIMEOUT).
 static size_t drainResponse(uint8_t* buf, size_t maxLen) {
   unsigned long tStart = millis();
-  const uint32_t EARLY_GAP_MS    = 2000;
-  const uint32_t TOTAL_WINDOW_MS = 5000;
+  const uint32_t GAP_MS          = 60;
+  const uint32_t MAX_WINDOW_MS   = 3500;
   size_t n = 0; bool got = false; unsigned long lastByte = tStart;
-  while ((millis() - tStart) < TOTAL_WINDOW_MS && (n < maxLen)) {
+  while ((millis() - tStart) < MAX_WINDOW_MS && (n < maxLen)) {
     if (SEERIAL.available()) { buf[n++] = SEERIAL.read(); lastByte = millis(); got = true; }
-    else if (got && (millis() - lastByte) >= EARLY_GAP_MS) break;
+    else if (got && (millis() - lastByte) >= GAP_MS) break;
     else {
 #ifdef ESP8266
       ESP.wdtFeed();
@@ -395,39 +420,29 @@ static String printableOf(const uint8_t* buf, size_t n) {
   return s;
 }
 
-// Ответы записи: "(ACK..." — успех, "(NAK..." — отказ инвертора.
+// Ответ записи (0x10) — эхо slave+fn+addr+cnt, 8 байт; CRC в конце.
 static bool respIsAck(const uint8_t* buf, size_t n) {
-  return n >= 4 && buf[0] == '(' && buf[1] == 'A' && buf[2] == 'C' && buf[3] == 'K';
-}
-static bool respIsNak(const uint8_t* buf, size_t n) {
-  return n >= 4 && buf[0] == '(' && buf[1] == 'N' && buf[2] == 'A' && buf[3] == 'K';
+  if (n < 8 || buf[0] != MODBUS_SLAVE || buf[1] != 0x10) return false;
+  return (buf[n-2] | ((uint16_t)buf[n-1] << 8)) == modbusCRC(buf, n - 2);
 }
 
-// Валидность команды для отправки в линию: команды Voltronic — заглавные буквы,
-// цифры и точка (пороговые PBCVxx.x и т.п.), длина 1..MAX_CMD_LEN.
-// ПРОД: в общую линию (ESP8266) шлются ТОЛЬКО валидные команды — мусор на шину
-// не отправляется ни при каком пути (web/расписание/статус).
+// Валидность «команды» веб-формы: Modbus-строка "r|w addr [val...]" (hex),
+// например "r 0x4102 2" или "w 4102 0". В линию идут только такие строки.
 static bool isValidCmd(const char* cmd) {
   size_t n = strlen(cmd);
-  if (n == 0 || n > MAX_CMD_LEN) return false;
+  if (n == 0 || n > 64) return false;
   for (size_t i = 0; i < n; i++) {
     char c = cmd[i];
-    if (!((c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.')) return false;
+    if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+         c == ' ')) return false;
   }
   return true;
 }
 
-// Отправка команды + приём ответа. Возвращает число байт ответа (0 = TIMEOUT).
-static size_t sendVoltronicRaw(const char* cmd, uint8_t* buf, size_t maxLen) {
-  if (!isValidCmd(cmd)) {
-    DBG_PRINTF("[inv] REJECT invalid command (not sent to line): %s\n", cmd);
-    return 0;
-  }
-  uint8_t pkt[MAX_CMD_LEN + 4];
-  size_t len = buildCommand(cmd, pkt, sizeof(pkt));
-  if (!len) { DBG_PRINTLN("[inv] bad command (empty or too long)"); return 0; }
-
-  DBG_PRINT("[inv] -> "); DBG_PRINTLN(cmd);
+// Отправка Modbus-кадра + приём ответа. Возвращает число байт ответа (0 = TIMEOUT).
+static size_t sendModbusFrame(const uint8_t* pkt, size_t len, const char* label,
+                              uint8_t* buf, size_t maxLen) {
+  DBG_PRINTF("[inv] -> %s\n", label);
   while (SEERIAL.available()) SEERIAL.read();   // очистка RX от хвостов прошлого
   SEERIAL.write(pkt, len);
   size_t n = drainResponse(buf, maxLen);
@@ -440,98 +455,85 @@ static size_t sendVoltronicRaw(const char* cmd, uint8_t* buf, size_t maxLen) {
   return n;
 }
 
-// Извлекает поля ответа чтения "(" + payload + CRC(2) + 0x0D: печатные символы
-// после '(' до первого непечатного (CRC), разбивка по пробелам.
-// Возвращает число полей (0 — кадр не является ответом чтения).
-static size_t extractFields(const uint8_t* buf, size_t n, String f[], size_t maxF) {
-  if (n < 2 || buf[0] != '(') return 0;
-  String payload;
-  payload.reserve(n);
-  for (size_t i = 1; i < n; i++) {
-    uint8_t c = buf[i];
-    if (c < 0x20 || c > 0x7E) break;   // CRC / конец кадра
-    payload += (char)c;
-  }
-  size_t cnt = 0; int start = -1;
-  for (size_t i = 0; i <= payload.length() && cnt < maxF; i++) {
-    if (i < payload.length() && payload[i] != ' ') {
-      if (start < 0) start = (int)i;
-    } else if (start >= 0) {
-      f[cnt++] = payload.substring(start, i);
-      start = -1;
-    }
-  }
-  return cnt;
+// Чтение regs cnt штук с адреса addr в out[]. Возвращает true при успешном разборе.
+static bool readRegs(uint16_t addr, uint16_t cnt, int16_t* out) {
+  static uint8_t buf[RESPONSE_BUFFER_MAX];
+  uint8_t pkt[8];
+  size_t len = buildReadFrame(addr, cnt, pkt);
+  char label[24]; snprintf(label, sizeof(label), "READ 0x%04X x%u", addr, cnt);
+  size_t n = sendModbusFrame(pkt, len, label, buf, sizeof(buf));
+  if (n == 0) return false;
+  int got = parseReadReply(buf, n, out, MAX_REG_CNT);
+  return got == (int)cnt;
 }
 
-// Одна отправка команды записи (v1.5: повторы убраны — авто-контроль каждые 5 мин
-// сам повторит при несоответствии настроек; ретраи внутри команды не нужны).
-// Возвращает true только при "(ACK"; lastResp — ответ инвертора или "TIMEOUT".
-static bool sendInvCmd(const char* cmd, String& lastResp) {
-  static uint8_t buf[RESPONSE_BUFFER_MAX];   // static — экономия стека
-  size_t n = sendVoltronicRaw(cmd, buf, sizeof(buf));
-  if (n == 0) {
-    lastResp = "TIMEOUT";
-    DBG_PRINTF("[inv] %s TIMEOUT\n", cmd);
-    return false;
-  }
+// Запись одного значения в регистр. true — эхо-ответ инвертора.
+static bool writeReg(uint16_t addr, uint16_t value) {
+  static uint8_t buf[RESPONSE_BUFFER_MAX];
+  uint8_t pkt[16];
+  size_t len = buildWriteFrame(addr, &value, 1, pkt);
+  if (!len) return false;
+  char label[24]; snprintf(label, sizeof(label), "WRITE 0x%04X=%u", addr, value);
+  size_t n = sendModbusFrame(pkt, len, label, buf, sizeof(buf));
+  return n > 0 && respIsAck(buf, n);
+}
+
+// Одна отправка записи в регистр (авто-контроль каждые 5 мин сам повторит при
+// несоответствии). Возвращает true при эхо-ответе; lastResp — для отчёта.
+static bool sendInvCmd(uint16_t addr, uint16_t value, String& lastResp) {
+  static uint8_t buf[RESPONSE_BUFFER_MAX];
+  uint8_t pkt[16];
+  size_t len = buildWriteFrame(addr, &value, 1, pkt);
+  if (!len) { lastResp = "bad frame"; return false; }
+  char label[24]; snprintf(label, sizeof(label), "WRITE 0x%04X=%u", addr, value);
+  size_t n = sendModbusFrame(pkt, len, label, buf, sizeof(buf));
+  if (n == 0) { lastResp = "TIMEOUT"; return false; }
   lastResp = printableOf(buf, n);
-  if (respIsAck(buf, n)) {
-    DBG_PRINTF("[inv] %s ACK\n", cmd);
-    lastResp = String(cmd) + ": ACK";
-    return true;
-  }
-  if (respIsNak(buf, n)) DBG_PRINTF("[inv] %s NAK (отказ инвертора)\n", cmd);
+  if (respIsAck(buf, n)) { lastResp = String("0x") + String(addr, HEX) + ": ACK"; return true; }
+  DBG_PRINTF("[inv] write 0x%04X — bad echo\n", addr);
   return false;
 }
 
-// Короткий отчёт телеметрии для веб-страницы: QPIGS.
-// Поля (из parse_QPIGS.ino): [0] сеть V, [6] нагрузка %, [8] АКБ V,
-// [9] ток заряда АКБ A, [10] SOC %, [11] температура C.
-static String voltronicStatusText() {
-  static uint8_t buf[RESPONSE_BUFFER_MAX];
-  size_t n = sendVoltronicRaw("QPIGS", buf, sizeof(buf));
-  if (n == 0) return "Status: TIMEOUT";
-  String f[24];
-  size_t cnt = extractFields(buf, n, f, 24);
-  if (cnt < 12) return "Status: unexpected reply (" + printableOf(buf, n) + ")";
+// Короткий отчёт телеметрии для веб-страницы: WF_Simplify (ICAura INV-Modbus).
+// Один блок 80..93 (сеть V 80, нагрузка % 93) + блок 128..132 (АКБ V/ток/SOC),
+// все единицы x0.1.
+static String modbusStatusText() {
+  int16_t a[14];   // addr 80..93
+  bool ok1 = readRegs(80, 14, a);
+  int16_t b[5];    // addr 128..132: V, ток, -V, -ток, SOC
+  bool ok2 = readRegs(128, 5, b);
+  if (!ok1 && !ok2) return "Status: TIMEOUT";
   String s;
-  s += "Grid: " + f[0] + " V\n";
-  s += "Load: " + f[6] + " %\n";
-  s += "Bat: " + f[8] + " V, charge " + f[9] + " A\n";
-  s += "SOC: " + f[10] + " %\n";
-  s += "Temp: " + f[11] + " C";
+  if (ok1) {
+    s += "Grid: " + String(a[0] / 10.0) + " V\n";
+    s += "Load: " + String(a[13] / 10.0) + " %\n";   // addr 93
+  }
+  if (ok2) {
+    s += "Bat: " + String(b[0] / 10.0) + " V, " + String(b[1] / 10.0) + " A\n";
+    s += "SOC: " + String(b[4] / 10.0) + " %";
+  }
   return s;
 }
 
-// Сценарий DAY/NIGHT — пара команд Voltronic (как в voltronic_daynight_test):
-//   DAY   = POP02 (SBU: солнце->АКБ->сеть, посылка разрешена) + PCP03 (OSO: только солнце)
-//            + MUCHGC002 (макс. ток заряда от сети 2А);
-//   NIGHT = POP00 (UTI: стоп посылки)                        + PCP02 (SNU: солнце+сеть;
-//            ночью — заряд от сети) + MUCHGC040 (макс. ток заряда от сети 40А).
-//   PCP00 (CU) в прошивке PI30 отсутствует: ACK есть, эффект нулевой (live-тест
-//   14.12.2026: после PCP00 поле [17] QPIRI не изменилось) — поэтому SNU.
-// Каждая команда — ОДНА отправка (v1.5); между командами пауза 1500 мс
-// (стабилизация настроек инвертором, не повтор).
+// Сценарий DAY/NIGHT — пара записей Modbus (WF_UserSet):
+//   reg4102 = Output priority:   0 GPB / 1 PGB / 2 PBG / 3 MKS
+//   reg4104 = Charging priority: 0 PNG / 1 OPV / 2 PVF
+//   reg4105 = AC charging current, 1А (2–120).
+// DAY   (6:00–22:00): GPB + PNG + ток 2А  (посылка в сеть, заряд только солнце)
+// NIGHT (22:00–6:00): PGB + OPV + ток 40А (заряд от сети разрешён)
+// Каждая запись — ОДНА отправка; между записями пауза 500 мс (Modbus быстрый).
 static String applyScenario(bool day) {
-  const char* popCmd = day ? "POP02" : "POP00";
-  // Fanus (PCP_INVERTED 1): коды PCP инвертированы — PCP02 -> OSO, PCP03 -> SNU,
-  // поэтому команды меняются местами, чтобы сохранить функциональный смысл
-  // (день = только солнце, ночь = сеть+солнце). PI30 (PCP_INVERTED 0): NIGHT = SNU
-  // (PCP00 в прошивке нет).
-  const char* pcpCmd = PCP_INVERTED ? (day ? "PCP02" : "PCP03")   // Fanus
-                                    : (day ? "PCP03" : "PCP02");  // PI30
-  // v1.7: MUCHGC (ток заряда от сети) УБРАН из DAY/NIGHT по просьбе — строки
-  // закомментированы (не удалены), вдруг потом понадобятся:
-  // const char* gcCmd = day ? "MUCHGC002" : "MUCHGC040";
+  const uint16_t prioVal  = day ? 0 : 1;   // GPB / PGB
+  const uint16_t cprioVal = day ? 0 : 1;   // PNG / OPV
+  const uint16_t currVal  = day ? 2 : 40;  // AC charging current, A (как MUCHGC в v1.x)
 
   String lastResp;
-  bool ok1 = sendInvCmd(popCmd, lastResp);
-  safeDelay(1500);   // пауза между командами сценария (как в solar_voltronic_v1 v1.6)
-  bool ok2 = ok1 ? sendInvCmd(pcpCmd, lastResp) : false;
-  // safeDelay(1500);
-  // bool ok3 = (ok1 && ok2) ? sendInvCmd(gcCmd, lastResp) : false;   // MUCHGC отключён
-  bool ok = ok1 && ok2;
+  bool ok1 = sendInvCmd(0x4102, prioVal, lastResp);
+  safeDelay(500);
+  bool ok2 = ok1 ? sendInvCmd(0x4104, cprioVal, lastResp) : false;
+  safeDelay(500);
+  bool ok3 = ok2 ? sendInvCmd(0x4105, currVal, lastResp) : false;
+  bool ok = ok1 && ok2 && ok3;
 
   gLastApplyOk = ok;
   if (ok) {
@@ -539,20 +541,20 @@ static String applyScenario(bool day) {
     if (day) gDayAppliedYday = (uint16_t)lt.tm_yday;
     else     gNightAppliedYday = (uint16_t)lt.tm_yday;
   }
-  String rep = String(popCmd) + "=" + (ok1 ? "ACK" : "FAIL") + " + " +
-               pcpCmd + "=" + (ok2 ? "ACK" : (ok1 ? "FAIL" : "skipped")) +
-               " [" + lastResp + "]";
-  // MUCHGC отключён в v1.7 (см. выше)
+  String rep = String("4102=") + prioVal + (ok1 ? ":ACK" : ":FAIL") + " + "
+             + "4104=" + cprioVal + (ok2 ? ":ACK" : (ok1 ? ":FAIL" : ":skip")) + " + "
+             + "4105=" + currVal + (ok3 ? ":ACK" : (ok2 ? ":FAIL" : ":skip")) +
+             " [" + lastResp + "]";
   return (ok ? "OK: " : "FAIL: ") + rep;
 }
 
-// ---------------- контроль DAY/NIGHT по часам (такт 5 мин, v1.5) ----------------
-// Каждые CHECK_INTERVAL_MS (5 мин) читаем QPIRI и сверяем поля [16]=POP, [17]=PCP
-// и [13]=MUCHGC с нормой текущего времени:
-//   6:00–22:00  -> DAY:   POP=2 (POP02 SBU), PCP=3 (PCP03 OSO), MUCHGC=2А
-//   22:00–6:00  -> NIGHT: POP=0 (POP00 UTI), PCP=2 (PCP02 SNU), MUCHGC=40А
+// ---------------- контроль DAY/NIGHT по часам (такт 5 мин) ----------------
+// Каждые CHECK_INTERVAL_MS читаем WF_UserSet (reg4102..4105, один блок 0x03)
+// и сверяем с нормой времени:
+//   6:00–22:00  -> DAY:   4102=0 (GPB), 4104=0 (PNG), 4105=2А
+//   22:00–6:00  -> NIGHT: 4102=1 (PGB), 4104=1 (OPV), 4105=40А
 // При несоответствии — ОДНА попытка переключения (без повторов): не вышло —
-// следующая попытка через 5 мин. Окон и суточных защёлок больше нет (v1.5).
+// следующая попытка через 5 мин.
 static void checkDayNightByTime() {
   uint32_t now = virtualNow();
   if (!now) {
@@ -566,44 +568,82 @@ static void checkDayNightByTime() {
 
   bool day = (lt.tm_hour >= DAY_HOUR_START && lt.tm_hour < NIGHT_HOUR_START);
 
-  int expPop = day ? 2 : 0;   // POP: DAY=2 (POP02 SBU), NIGHT=0 (POP00 UTI)
-  // Fanus: предполагается, что QPIRI [17] отражает номер отправленного кода как есть
-  // (raw-код), поэтому при PCP_INVERTED ожидаемые значения тоже меняются местами.
-  // При подключении Fanus сверить эмпирически: послать PCP02/PCP03 и прочитать [17].
-  int expPcp = PCP_INVERTED ? (day ? 2 : 3)    // Fanus
-                            : (day ? 3 : 2);   // PI30: DAY=3 (PCP03 OSO), NIGHT=2 (PCP02 SNU)
-  // int expGc = day ? 2 : 40;  // v1.7: MUCHGC исключён из сверки (DAY/NIGHT)
+  int expPrio  = day ? 0 : 1;    // 4102: GPB / PGB
+  int expCprio = day ? 0 : 1;    // 4104: PNG / OPV
+  int expCurr  = day ? 2 : 40;   // 4105: AC charge current, A
 
-  // чтение фактических настроек: QPIRI, поля [16]=POP, [17]=PCP
-  static uint8_t buf[RESPONSE_BUFFER_MAX];
-  size_t n = sendVoltronicRaw("QPIRI", buf, sizeof(buf));
-  if (n == 0) {
-    DBG_PRINTLN("[check] QPIRI timeout — skip this cycle");
+  // чтение фактических настроек: один блок reg4102..4105 (0x4102)
+  int16_t r[4] = {0,0,0,0};
+  if (!readRegs(0x4102, 4, r)) {
+    DBG_PRINTLN("[check] userset read timeout — skip this cycle");
     return;
   }
-  String f[26];
-  size_t cnt = extractFields(buf, n, f, 26);
-  if (cnt < 18) {
-    DBG_PRINTLN("[check] unexpected QPIRI reply — skip this cycle");
-    return;
-  }
-  int curPop = f[16].toInt();
-  int curPcp = f[17].toInt();
-  int curGc  = f[13].toInt();   // макс. ток заряда от сети (амперы)
+  int curPrio  = r[0];
+  int curCprio = r[2];   // 4104 = 4102+2
+  int curr     = r[3];   // 4105 = 4102+3
 
-  DBG_PRINTF("[check] %02d:%02d -> %s (expect POP=%d PCP=%d GC=%d, actual POP=%d PCP=%d GC=%d)\n",
-             lt.tm_hour, lt.tm_min, day ? "DAY" : "NIGHT", expPop, expPcp, curPop, curPcp, curGc);
+  DBG_PRINTF("[check] %02d:%02d -> %s (expect P=%d C=%d I=%d, actual P=%d C=%d I=%d)\n",
+             lt.tm_hour, lt.tm_min, day ? "DAY" : "NIGHT", expPrio, expCprio, expCurr,
+             curPrio, curCprio, curr);
 
-  if (curPop == expPop && curPcp == expPcp) {   // v1.7: сверка только POP+PCP (MUCHGC исключён)
+  if (curPrio == expPrio && curCprio == expCprio) {
     DBG_PRINTLN("[check] settings match — nothing to do");
     return;
   }
 
   DBG_PRINTLN("[check] MISMATCH -> one switch attempt");
-  String rep = applyScenario(day);   // ОДНА попытка (v1.5): следующий контроль через 5 мин
+  String rep = applyScenario(day);   // ОДНА попытка: следующий контроль через 5 мин
   uint32_t vn = virtualNow();
   gScenarioResult = String(day ? "AUTO DAY @ " : "AUTO NIGHT @ ") + fmtLocal(vn) + "\n" + rep;
   gScenarioResultMs = millis();
+}
+
+// Пользовательская Modbus-команда из веб-формы:
+//   "r 4102 4"   — чтение 4 регистров с адреса 4102 (hex/dec)
+//   "w 4102 0 1" — запись значений в регистры, начиная с 4102
+// Возвращает человекочитаемый ответ (или "TIMEOUT"/"bad command").
+static String execUserModbusCmd(const String& cmdIn) {
+  const char* p = cmdIn.c_str();
+  while (*p == ' ') p++;
+  char mode = *p ? (*p | 0x20) : ' ';
+  String toks[6]; int nt = 0;
+  if (*p) p++;
+  while (*p && nt < 6) {
+    while (*p == ' ') p++;
+    if (!*p) break;
+    const char* s = p;
+    while (*p && *p != ' ') p++;
+    toks[nt++] = String(s, p - s);
+  }
+  if (nt < 2 || (mode != 'r' && mode != 'w')) return "bad command";
+  uint16_t addr = (uint16_t)strtoul(toks[0].c_str(), NULL, 0);
+  static uint8_t buf[RESPONSE_BUFFER_MAX];
+  if (mode == 'r') {
+    long cntL = strtol(toks[1].c_str(), NULL, 0);
+    if (cntL < 1 || cntL > MAX_REG_CNT) return "count 1.." + String(MAX_REG_CNT);
+    int16_t vals[MAX_REG_CNT];
+    uint8_t pkt[8];
+    size_t len = buildReadFrame(addr, (uint16_t)cntL, pkt);
+    char label[24]; snprintf(label, sizeof(label), "READ 0x%04X x%ld", addr, cntL);
+    size_t n = sendModbusFrame(pkt, len, label, buf, sizeof(buf));
+    if (n == 0) return "TIMEOUT";
+    int got = parseReadReply(buf, n, vals, MAX_REG_CNT);
+    if (got < 0) return "bad reply: " + printableOf(buf, n);
+    String s = "READ 0x" + String(addr, HEX) + ":";
+    for (int i = 0; i < got; i++) { s += ' '; s += String((int)vals[i]); s += " @0x" + String(addr + i, HEX); }
+    return s;
+  } else {
+    uint16_t vals[MAX_REG_CNT]; size_t nv = 0;
+    for (int i = 1; i < nt && nv < MAX_REG_CNT; i++) vals[nv++] = (uint16_t)strtoul(toks[i].c_str(), NULL, 0);
+    if (nv == 0) return "no values";
+    uint8_t pkt[40];
+    size_t len = buildWriteFrame(addr, vals, nv, pkt);
+    if (!len) return "too many values";
+    char label[32]; snprintf(label, sizeof(label), "WRITE 0x%04X x%u", addr, (unsigned)nv);
+    size_t n = sendModbusFrame(pkt, len, label, buf, sizeof(buf));
+    if (n == 0) return "TIMEOUT";
+    return respIsAck(buf, n) ? "WRITE ACK" : ("bad reply: " + printableOf(buf, n));
+  }
 }
 
 // ---------------- точка доступа для веб-интерфейса ----------------
@@ -689,20 +729,20 @@ void setupWebRoutes() {
     s += "<small>Auto-check every 5 min: QPIRI vs time norm — DAY 6:00-22:00 (POP02+PCP03), NIGHT 22:00-6:00 (POP00+PCP03 SNU). MUCHGC отключён в сценарии. ";
     s += "При несоответствии — ОДНА попытка переключения, без повторов (v1.5).</small><br>";
 
-    s += "<hr><h3>Voltronic PI30 inverter (ASCII protocol, 2400 baud)</h3>";
+    s += "<hr><h3>Inverter (Modbus RTU, JSDSolar/ICAura class, 9600 8N1)</h3>";
     s += "<form action='/get_uart'><input type='submit' name='" + String(PARAM_DAY) + "' value='DAY now (POP02 SBU + PCP03)'></form><br>";
     s += "<form action='/get_uart'><input type='submit' name='" + String(PARAM_NIGHT) + "' value='NIGHT now (POP00 + PCP03 SNU)'></form><br>";
     s += "<small>Manual override: авто-контроль исправит несоответствие при ближайшей проверке (≤5 мин).</small><br>";
-    s += "<form action='/voltronic_status'><input type='submit' value='Voltronic status (QPIGS: grid/load/bat/SOC/temp)'></form><br>";
+    s += "<form action='/voltronic_status'><input type='submit' value='Status (grid/load/battery/SOC)'></form><br>";
     s += "<small>Last inverter reply: ";
     s += gLastInvRaw.length() ? (gLastInvRaw + " @ " + gLastInvRawAt)
                               : "(none — кнопка не нажималась или ответа не было)";
     s += "</small><br>";
-    s += "<form action='/get_uart'>Max grid charge current (A, menu 11): ";
+    s += "<form action='/get_uart'>AC charging current (A, reg 4105): ";
     s += "<input type='number' name='" + String(PARAM_MUCHGC) + "' min='0' max='999' placeholder='e.g. 20' style='width:80px'>";
     s += "<input type='submit' value='Set MUCHGC'></form><br>";
-    s += "<small>MUCHGCxxx — макс. ток заряда от сети (амперы, 3 цифры с нулями). Общий лимит солнце+сеть — MNCHGCxxx (п.02) через поле команды ниже.</small><br>";
-    s += "<form action='/get_uart'>Command: <input type='text' name='" + String(PARAM_RAWCMD) + "' placeholder='e.g. QPIRI, QPIGS, MNCHGC030' style='width:220px'><input type='submit' value='Send'></form><br>";
+    s += "<small>Регистр 4105 — AC charging current (2–120 A). Через поле команды можно писать любые регистры: 'w 4102 1'.</small><br>";
+    s += "<form action='/get_uart'>Command: <input type='text' name='" + String(PARAM_RAWCMD) + "' placeholder='r 4102 4 / w 4102 0 (hex)' style='width:220px'><input type='submit' value='Send'></form><br>";
 
     // последние результаты (показываются 5 минут)
     if (gScenarioResult.length() > 0 && (uint32_t)(millis() - gScenarioResultMs) < 300000UL) {
@@ -712,7 +752,7 @@ void setupWebRoutes() {
       s += tmp;
     }
     if (gStatusResult.length() > 0 && (uint32_t)(millis() - gStatusResultMs) < 300000UL) {
-      s += "<hr><b>Last voltronic status:</b><br>";
+      s += "<hr><b>Last status:</b><br>";
       String tmp = gStatusResult;
       tmp.replace("\n", "<br>");
       s += tmp;
@@ -758,7 +798,7 @@ void setupWebRoutes() {
     // роняет ESP8266; результат появится на главной странице после обновления
     gStatusPending = true;
     request->send(200, "text/html",
-      "<meta charset='utf-8'><body style='font-family:sans-serif;'>Voltronic status requested. "
+      "<meta charset='utf-8'><body style='font-family:sans-serif;'>Status requested. "
       "Result will appear on the home page after refresh (~10 s). "
       "<br><a href='/'>Return</a></body>");
   });
@@ -772,11 +812,11 @@ void setupWebRoutes() {
       // CONT-контексте. Обработчик мгновенно отвечает, без блокировок.
       DBG_PRINTLN("[web] DAY button -> queued");
       gScenarioPending = 1;
-      localMsg = "DAY command queued (POP02+PCP03). Result will appear on this page after refresh (~10 s).";
+      localMsg = "DAY command queued (4102=GPB, 4104=PNG, 4105=2A). Result will appear on this page after refresh (~10 s).";
     } else if (request->hasParam(PARAM_NIGHT)) {
       DBG_PRINTLN("[web] NIGHT button -> queued");
       gScenarioPending = -1;
-      localMsg = "NIGHT command queued (POP00+PCP03 SNU). Result will appear on this page after refresh (~10 s).";
+      localMsg = "NIGHT command queued (4102=PGB, 4104=OPV, 4105=40A). Result will appear on this page after refresh (~10 s).";
     } else if (request->hasParam(PARAM_HOUR) && request->hasParam(PARAM_MINUTE)) {
       int hh = request->getParam(PARAM_HOUR)->value().toInt();
       int mm = request->getParam(PARAM_MINUTE)->value().toInt();
@@ -795,8 +835,7 @@ void setupWebRoutes() {
         if (gNtpSynced) localMsg += " NOTE: NTP synced — NTP has priority, clock unchanged.";
       }
     } else if (request->hasParam(PARAM_MUCHGC)) {
-      // макс. ток заряда от сети (п.11): MUCHGCxxx, цифры = амперы
-      // (формат проверен: MUCHGC020 -> ACK; сверка — QPIRI поле [13])
+      // AC charging current: регистр 4105 (1A, диапазон 2–120 по докам ICAura)
       String v = request->getParam(PARAM_MUCHGC)->value();
       v.trim();
       bool okDigits = v.length() > 0 && v.length() <= 3;
@@ -804,25 +843,20 @@ void setupWebRoutes() {
         if (v[i] < '0' || v[i] > '9') okDigits = false;
       }
       long amps = okDigits ? v.toInt() : -1;
-      if (!okDigits || amps < 0 || amps > 999) {
-        localMsg = "Bad current: enter amps as digits, 0..999";
+      if (!okDigits || amps < 2 || amps > 120) {
+        localMsg = "Bad current: enter amps as digits, 2..120";
       } else {
-        char cmd[16];
-        snprintf(cmd, sizeof(cmd), "MUCHGC%03ld", amps);
-        gMuchgcPending = cmd;   // исполнение в loop(), не в контексте веб-обработчика
-        localMsg = String("Queued: ") + cmd + " (max grid charge current = " + amps +
-                   " A).<br>Result will appear on this page after refresh (~10 s).";
+        gMuchgcPending = String("w 4105 ") + amps;   // исполнение в loop()
+        localMsg = String("Queued: write 0x4105 = ") + amps +
+                   " A (AC charging current).<br>Result will appear on this page after refresh (~10 s).";
       }
     } else if (request->hasParam(PARAM_RAWCMD)) {
       localMsg = request->getParam(PARAM_RAWCMD)->value();
       localMsg.trim();
-      localMsg.toUpperCase();   // команды Voltronic — заглавные
       if (localMsg.length() == 0) {
         localMsg = "(empty command ignored)";
       } else if (!isValidCmd(localMsg.c_str())) {
-        // прод: в линию шлются только валидные команды ([A-Z0-9.], 1..MAX_CMD_LEN)
-        localMsg = "Invalid command (allowed: A-Z, 0-9, '.', max " + String(MAX_CMD_LEN) +
-                   " chars): " + localMsg;
+        localMsg = "Invalid command (format: 'r|w addr [vals...]' hex, max 64 chars): " + localMsg;
       } else {
         // постановка в очередь для loop() вместо блокирующей отправки
         gRawCmdPending = localMsg;
@@ -880,11 +914,11 @@ static void notFound(AsyncWebServerRequest *request) {
 // ---------------- setup / loop ----------------
 void setup() {
 #ifdef ESP8266
-  // прод: общий UART с USB — единственная скорость 2400 (Voltronic), лог выключен
+  // прод: общий UART с USB — единственная скорость 9600 (Modbus), лог выключен
   SEERIAL.begin(INV_BAUD);
 #else
-  SERIAL.begin(9600);                             // отдельный лог-порт (ESP32)
-  SEERIAL.begin(INV_BAUD);                         // Voltronic PI30: 2400 бод 8N1
+  SERIAL.begin(115200);                           // отдельный лог-порт (ESP32)
+  SEERIAL.begin(INV_BAUD);                         // инвертор Modbus RTU: 9600 8N1
 #endif
   pinMode(LED_BUILTIN, OUTPUT);
   gRtcPresent = rtc.begin();                      // проба DS1307 на 0x68
@@ -915,13 +949,13 @@ void loop() {
     gScenarioResultMs = millis();
   }
 
-  // телеметрия QPIGS из веб — исполняем здесь (CONT), результат на главной
+  // телеметрия из веб — исполняем здесь (CONT), результат на главной
   if (gStatusPending) {
     gStatusPending = false;
-    DBG_PRINTLN("[web] voltronic status queued -> execute");
-    String rep = voltronicStatusText();
+    DBG_PRINTLN("[web] status queued -> execute");
+    String rep = modbusStatusText();
     uint32_t now = virtualNow();
-    gStatusResult = "Voltronic status @ " + fmtLocal(now) + "\n" + rep;
+    gStatusResult = "Status @ " + fmtLocal(now) + "\n" + rep;
     gStatusResultMs = millis();
   }
 
@@ -930,23 +964,21 @@ void loop() {
     String cmdText = gRawCmdPending;
     gRawCmdPending = "";
     DBG_PRINTF("[web] rawcmd queued -> execute: %s\n", cmdText.c_str());
-    static uint8_t buf[RESPONSE_BUFFER_MAX];
-    size_t n = sendVoltronicRaw(cmdText.c_str(), buf, sizeof(buf));
-    String resp = (n == 0) ? "TIMEOUT" : printableOf(buf, n);
+    String resp = execUserModbusCmd(cmdText);
+    size_t n = resp.length();
     uint32_t now = virtualNow();
     gRawCmdResult = "[raw] " + cmdText + " @ " + fmtLocal(now) + "\n" + resp;
     gRawCmdResultMs = millis();
   }
 
-  // макс. ток заряда от сети из веб — исполняем здесь (CONT), результат на главной
+  // AC charging current из веб — исполняем здесь (CONT), результат на главной
   if (gMuchgcPending.length() > 0) {
     String cmdText = gMuchgcPending;
     gMuchgcPending = "";
     DBG_PRINTF("[web] muchgc queued -> execute: %s\n", cmdText.c_str());
-    String resp;
-    sendInvCmd(cmdText.c_str(), resp);
+    String resp = execUserModbusCmd(cmdText);
     uint32_t now = virtualNow();
-    gMuchgcResult = "[MUCHGC] @ " + fmtLocal(now) + "\n" + resp;
+    gMuchgcResult = "[AC charge] @ " + fmtLocal(now) + "\n" + resp;
   }
 
   // отслеживание статуса STA
