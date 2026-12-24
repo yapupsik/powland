@@ -1,227 +1,294 @@
 /*********
-  powland7 — управление инвертором Voltronic PI30 (Powland) + Telegram-отчёты
-  Основа: voltronic/solar_voltronic_v1.ino v1.8 (2026-12-11), скопирован без изменений.
+  powland7 — управление инвертором Voltronic PI30 (Powland) ПО ЧАСAM + веб-формы
+  Основа: voltronic/solar_voltronic_rtc/solar_voltronic_rtc.ino v1.7 (2026-12-18),
+  скопирован в новый проект powland7 без изменения логики.
 
   ================== ЛОГ ИЗМЕНЕНИЙ ==================
-  v1.9  2026-12-24 20:37 — новый проект powland7: копия solar_voltronic_v1 v1.8,
-      переименована в powland7.ino, лог и заголовок обновлены. Логика не менялась.
+  v1.9 2026-12-24 20:50 — powland7 пересобран на базе solar_voltronic_rtc v1.7
+      (самый свежий voltronic-скаetch): DS1307/NTP/ручные часы, авто-контроль
+      QPIRI каждые 5 мин, PCP_INVERTED (Fanus), MUCHGC больше не меняется в
+      DAY/NIGHT. Заголовок/лог обновлены; логика не менялась.
+      (Предыдущая база powland7 v1.8 = solar_voltronic_v1.ino от 11.12.)
 
-  v1.0  2026-12-11 11:05 — первый сбор нового файла на базе solar_esp.ino:
-      * перенесён код Voltronic PI30 из voltronic_sendwithcrc.ino:
-        - getVoltronicCRC(): CRC-16 XMODEM + "костыль" Voltronic (байты
-          0x0A/0x0D/0x28 инкрементируются на +1);
-        - buildCommand(): пакет = команда + CRC_hi + CRC_lo + \r;
-        - drainResponse(): приём полного ответа (окно 4 с, ранний выход
-          по паузе 1.2 с против хвостового мусора линии MAX3232);
-      * Modbus-заглушки solar_esp убраны; UART только Voltronic, 2400 бод;
-      * расписание по NTP-времени: 06:00 -> DAY (POP02+PCP03),
-        22:00 -> NIGHT (POP00+PCP00) + отчёт в Telegram ya_userid,
-        по одному разу в сутки (защита по tm_yday);
-      * Telegram: day/night — ручной сценарий; ЛЮБАЯ другая строка
-        (>=2 симв., без пробелов и '=') -> команда инвертору с авто-CRC,
-        в TG приходит СЫРОЙ ответ инвертора;
-      * веб: кнопки DAY / NIGHT + поле произвольной команды.
+  ================== БАЗА: solar_voltronic_rtc v1.7 ==================
+  Основа: solar_growatt_rtc.ino v1.20 (рабочий, НЕ трогаем) — та же архитектура
+  (AP SOLAR1 + веб + DS1307/NTP/ручные часы + контроль DAY/NIGHT по расписанию),
+  но протокольный слой заменён с Growatt Modbus RTU на Voltronic ASCII.
 
-  v1.1  2026-12-11 11:20 — убран авто-рестарт раз в 30 мин (мешал бы
-      стабильности расписания и счёта суток); устройство работает
-      до первого отключения питания.
+  ================== ОТЛИЧИЯ ОТ БАЗЫ (GROWATT -> VOLTRONIC) ==================
+  * Протокол: ASCII-команды вместо Modbus-регистров.
+      кадр запроса:  <CMD> + CRC_hi + CRC_lo + 0x0D  (CRC-16/XMODEM по команде,
+                     "костыль" Voltronic: байты CRC 0x0A/0x0D/0x28 инкрементируются +1);
+      ответ записи:  "(ACK..." (успех) или "(NAK..." (отказ);
+      ответ чтения:  "(" + payload(ASCII-поля через пробел) + CRC(2) + 0x0D.
+  * Скорость обмена: 2400 бод 8N1 (у Growatt было 9600).
+  * Сценарии DAY/NIGHT (как в voltronic_daynight_test / solar_voltronic_v1):
+      DAY   = POP02 (SBU, посылка в сеть) + PCP03 (OSO: заряд только от солнца)
+              + MUCHGC002 (макс. ток заряда от сети 2А);
+      NIGHT = POP00 (UTI, стоп посылки)   + PCP02 (SNU: заряд солнце+сеть,
+              ночью — от сети) + MUCHGC040 (макс. ток заряда от сети 40А).
+      ВАЖНО (live-тест PI30, 14.12.2026): PCP00 (CU) в этой прошивке ОТСУТСТВУЕТ —
+      инвертор отвечает ACK, но настройка НЕ применяется; поэтому для ночи
+      используется SNU (PCP02), разрешающий заряд от сети.
+      Подтверждение каждой команды — "(ACK"; между командами пауза 1500 мс.
+  * Контроль соответствия настроек: вместо чтения Modbus-регистров 1-2 шлётся
+    QPIRI и сверяются поля [16]=POP, [17]=PCP и [13]=MUCHGC (ток заряда от сети)
+    с нормой текущего времени.
+  * Кнопка статуса: QPIGS (сеть/нагрузка/АКБ/SOC/температура) вместо регистров
+    Growatt.
+  * Поле произвольной команды: ТЕКСТОВАЯ команда (напр. QPIRI, MUCHGC020),
+    CRC добавляется автоматически (у Growatt были HEX-байты кадра).
+  * Формы reg3/reg4 (holding-регистры Growatt) УБРАНЫ — у Voltronic нет
+    аналога в этой задаче.
+  * UART (прод-вариант v1.1):
+      ESP32:   SoftwareSerial RX=GPIO3, TX=GPIO2 -> MAX3232 -> PI30
+               (проверенная обвязка из voltronic_daynight_test); лог-порт
+               Serial ОТДЕЛЁН от инвертора, дебаг-лог ВКЛ.
+      ESP8266: UART инвертора ОБЩИЙ с USB (CH340, выводы TX/RX платы = GPIO1/GPIO3)
+               — как в базе growatt_rtc. Один UART — одна скорость: 2400 бод
+               (фиксирована протоколом Voltronic). В прод-варианте в эту линию
+               шлём ТОЛЬКО валидные команды (фильтр [A-Z0-9.] + длина 1..16,
+               регистр верхний) и НИКАКОГО лога: дебаг-лог выключен
+               (DEBUG_LOG=0), иначе лог засоряет шину инвертора.
 
-  v1.2  2026-12-11 11:35 — ручной ввод времени через веб (поля Часы+Минуты):
-      * без интернета время вносится вручную, дальше ведётся от millis()
-        (manual_epoch + (millis()-manual_ms)/1000);
-      * единый источник virtualNow(): NTP приоритетнее ручного ввода;
-      * расписание DAY/NIGHT переведено на virtualNow() — работает и офлайн;
-      * якорь ручной даты фиктивный (13.09.2020), но через 86400 с сутки
-        сдвигаются — tm_yday-защита расписания продолжает работать.
-
-  v1.3  2026-12-11 11:50 — команды DAY/NIGHT с повторами:
-      * sendInvCmdRetry(): до 20 попыток ИЛИ до подтверждения (ACK),
-        интервал 3 сек;
-      * цепочка сохранена: вторая команда не шлётся, если первая так
-        и не получила ACK (в отчёте "skipped"/"FAIL after 20 tries").
-
-  v1.4  2026-12-11 12:05 — два исправления по итогу ревизии ресетов:
-      * убран циклический рестарт при офлайне Telegram (>60 с): теперь
-        просто продолжаем работу, один предупреждающий лог за эпизод;
-      * веб-кнопка "СБРОС EEPROM (дефолты)" -> /reset_eeprom:
-        eeprom_init() (заводские ssid/pass/bot_password/token) + рестарт.
-
-  v1.5  2026-12-11 12:20 — подробные комментарии по всему коду (логика не менялась).
-  v1.6  2026-12-11 12:30 — пауза между командами сценария DAY/NIGHT: 500 -> 1500 мс.
-  v1.7  2026-12-11 12:40 — исправлен лимит BOT_PASSWORD на 9 симв. (веб и Telegram):
-      ячейка [40..49], байт длины токена на адресе 50 — более длинная строка
-      затирала токен. Веб: ошибка "Too long (max 9)"; TG: обрезка до 9 симв.
-  v1.8  2026-12-11 13:10 — защита от переполнения ячеек EEPROM «в память»:
-      * таблица EEPROM_CELLS[] (адрес + максимум симв.) — единый источник правды;
-      * ee_write_str() сама режет строку по таблице — забытая обрезка у
-        вызывающего больше не может переполнить ячейку;
-      * неизвестный адрес -> минимальный безопасный лимит 9 симв.;
-      * ee_write_token() делегирует ee_write_str() (ячейка TOKEN = 46).
+  ================== ЧТО СОХРАНЕНО ИЗ БАЗЫ БЕЗ ИЗМЕНЕНИЙ ==================
+  * Приоритет времени: NTP > DS1307 > manual(millis) (RTClib, RTC_Millis);
+  * AP SOLAR1 (10.10.1.1, pass 12345678) + STA из веб-формы/EEPROM (дефолт ya);
+  * авто-контроль каждые 5 мин (v1.5): чтение QPIRI и сверка [16]/[17]/[13] с
+    нормой времени (DAY 6:00-22:00 / NIGHT 22:00-6:00); при несоответствии —
+    ОДНА попытка переключения (окна и повторы убраны);
+  * веб-очереди: обработчик лишь ставит флаг, исполнение в loop() (CONT);
+  * safeDelay() с кормлением watchdog;
+  * тестовые хуки: /get_uart?chk=1 (цикл проверки), ?flag=d|n, ?dbg=1|0.
 
   ================== ТЕКУЩАЯ ВЕРСИЯ ==================
-  v1.9  2026-12-24 20:37 (powland7)
-
-  Итоговые пути ESP.restart():
-    - веб: Submit PASS / TOKEN (SSID/BOT_PASSWORD — без рестарта);
-    - веб: кнопка сброса EEPROM;
-    - Telegram: смена ssid/pass/bpass/token.
-    НЕ рестартует: офлайн TG, авто-таймер (убран).
-
-  Архитектура "или веб, или Telegram" сохранена намеренно —
-  одновременное поднятие AsyncWebServer + TLS-клиента не влезает в память.
-  Веб доступен только в AP-режиме (SOLAR1, 10.10.1.1), когда STA/TG не поднялись.
-
-  UART: ESP32 — Serial1 (RX=37, TX=39), 2400 бод; ESP8266 — общий Serial.
+  v1.7 2026-12-18 — DAY/NIGHT больше НЕ меняют ток заряда от сети (MUCHGC):
+       в applyScenario() и сверке checkDayNightByTime() отправка MUCHGC закомментирована
+       (строки сохранены, не удалены). Сценарий теперь POP+PCP только.
+  v1.6 2026-12-15 18:39 — опция Fanus: compile-time флаг PCP_INVERTED (по умолчанию 0 = PI30).
+       У инвертора Fanus коды меню PCP работают наоборот (PCP02 -> OSO, PCP03 -> SNU), поэтому
+       при стандартных кодах режимы выходят перепутанными (ночью ставится OSO). При
+       PCP_INVERTED 1 applyScenario() шлёт инвертированные PCP-команды, а checkDayNightByTime()
+       ожидает соответствующие значения [17]. POP/MUCHGC не инвертируются (проверен только PCP).
+  v1.5 2026-12-14 11:46 — модель авто-контроля: каждые 5 мин (CHECK_INTERVAL_MS=300000)
+       читается QPIRI, сверяются [16]=POP/[17]=PCP/[13]=MUCHGC с нормой времени; при
+       несоответствии — ОДНА попытка переключения. Окон 6:00-6:03/22:00-22:03 и суточных
+       защёлок больше нет; повторы команд убраны везде (sendInvCmdRetry -> sendInvCmd,
+       INV_MAX_TRIES/INV_RETRY_MS удалены).
+  v1.4 2026-12-14 11:28 — NIGHT-сценарий: PCP00 -> PCP02 (SNU). Live-тесты на PI30
+       показали: PCP00 (CU) получает ACK, но НЕ применяется (опции нет в прошивке,
+       см. пометку в voltronic_pi30.md «в 5ке этого нет»); PCP01/PCP02/PCP03 работают
+       (проверено по полю [17] QPIRI). SNU (PCP02) разрешает заряд от сети — для ночи.
+       Авто-контроль: норма NIGHT теперь [17]=2; обновлены подписи кнопок и подсказки.
+  v1.3 2026-12-14 00:25 — в сценарий DAY/NIGHT добавлена установка макс. тока заряда
+       от сети (MUCHGC, п.11): DAY -> MUCHGC002 (2А), NIGHT -> MUCHGC040 (40А);
+       третья команда в цепочке POP->PCP->MUCHGC с паузой 1500 мс; авто-контроль
+       теперь сверяет и поле [13] QPIRI (maxAcChargeA) вместе с [16]/[17].
+  v1.2 2026-12-14 00:07 — веб-форма «макс. ток заряда от сети» (п.11, MUCHGC):
+       ввод в амперах 0..999 -> MUCHGCxxx (3 цифры с нулями; проверенный формат
+       MUCHGC020 -> ACK); постановка в очередь + исполнение в loop() с ретраями;
+       результат последней установки показывается на главной до следующей смены.
+  v1.1 2026-12-13 20:52 — ПРОД-вариант для ESP8266: UART инвертора общий с USB
+       (CH340, TX/RX платы), 2400 бод; лог на этой линии отключён (DEBUG_LOG=0);
+       добавлена валидация команд перед отправкой ([A-Z0-9.], длина 1..16) —
+       в шину шлются только валидные команды; rawcmd с веб-страницы приводится
+       к верхнему регистру. ESP32 без изменений (отдельный лог-порт, dbg ВКЛ).
+  v1.0 2026-12-13 20:28 — первый порт solar_growatt_rtc v1.20 на Voltronic PI30.
 *********/
-// v0.1 2026-12-05 — начальная заготовка (solar_esp.ino)
 
 #include <Arduino.h>      // базовое API платформ (String, millis, delay...)
-#include <EEPROM.h>       // flash-память конфигурации (ESP32/ESP8266 эмулируют EEPROM во flash)
-#include <time.h>         // время: time(), localtime_r(), configTzTime()/configTime()
+#include <time.h>         // localtime_r() для разбора часа
+#include <Wire.h>         // I2C для DS1307 (ESP32: SDA=21/SCL=22; ESP8266: D2/D5)
+#include <TimeLib.h>      // tmElements_t, makeTime()/breakTime()
+#include <RTClib.h>       // Adafruit RTClib 2.1.4: RTC_DS1307 + RTC_Millis
 
-// Платформозависимые includes: у ESP32 и ESP8266 разные Wi-Fi/AsyncTCP/SSL-библиотеки
+// Платформозависимые includes: у ESP32 и ESP8266 разные Wi-Fi-библиотеки
 #ifdef ESP32
   #include <WiFi.h>
   #include <AsyncTCP.h>
-  #include <WiFiClientSecure.h>
 #elif defined(ESP8266)
   #include <ESP8266WiFi.h>
   #include <ESPAsyncTCP.h>
-  #include <WiFiClientSecure.h>   // BearSSL
 #else
   #error "Supported targets: ESP32 / ESP8266"
 #endif
 
+#ifdef ESP32
+  #include <SoftwareSerial.h>    // отдельный SoftwareSerial для инвертора
+#endif
 #include <ESPAsyncWebServer.h>   // асинхронный веб-сервер (не блокирует loop)
-#include <AsyncTelegram2.h>      // Telegram long-polling клиент (даёт telegram_cert и TBMessage)
+#include <EEPROM.h>              // хранение STA-учётки в flash
 
 // ---------------- UART к инвертору Voltronic PI30 ----------------
-// ESP32: отдельный аппаратный UART (Serial1) на пинах 37(RX)/39(TX) через MAX3232.
-// ESP8266: отдельного удобного UART нет — используем общий Serial (лог и инвертор
-// на одном порту; сырые ответы инвертора будут перемешаны с логами).
+// Voltronic PI30: ASCII-протокол, 2400 бод 8N1 (скорость фиксирована протоколом).
 #ifdef ESP32
-  #define TX1 39      // GPIO39 -> RX преобразователя MAX3232
-  #define RX1 37      // GPIO37 -> TX преобразователя MAX3232
-  #define SEERIAL Serial1
+  // ESP32: отдельный SoftwareSerial для инвертора + отдельный лог-порт Serial.
+  #define SS_RX 3        // GPIO3  -> TX преобразователя MAX3232 (проверенная обвязка)
+  #define SS_TX 2        // GPIO2  -> RX преобразователя MAX3232
+  SoftwareSerial ss(SS_RX, SS_TX);
+  #define SEERIAL ss
+  #define SERIAL Serial
 #elif defined(ESP8266)
-  #define SEERIAL Serial     // общий с логом порт (как в solar_esp.ino)
-#else
+  // ESP8266 (прод): UART инвертора ОБЩИЙ с USB-портом (CH340 на TX/RX платы).
+  // Один UART — одна скорость: 2400 бод. Лог выключен (DEBUG_LOG=0), чтобы не
+  // засорять линию инвертора; в шину шлются только валидные команды.
   #define SEERIAL Serial
+  #define SERIAL Serial
 #endif
-#define SERIAL Serial
 
-const long INV_BAUD = 2400;   // скорость обмена с PI30 — фиксированная протоколом (не настраивается)
+// ---------------- Отладочный вывод в UART (условная компиляция) ----------------
+// ESP32: лог-порт Serial отделён от инвертора — дебаг ВКЛ по умолчанию.
+// ESP8266 (прод): UART общий с инвертором — дебаг ВЫКЛ, в линии только команды.
+// Runtime-флаг gDbg (?dbg=1|0) позволяет заглушить лог без перепрошивки.
+#ifndef DEBUG_LOG
+  #ifdef ESP8266
+    #define DEBUG_LOG 0   // прод: общий UART — только валидные команды, без лога
+  #else
+    #define DEBUG_LOG 1   // ESP32: отдельный лог-порт
+  #endif
+#endif
+static volatile bool gDbg = true;
+
+#if DEBUG_LOG
+  #define DBG_ACTIVE() (gDbg)
+  #define DBG_PRINT(x)     do { if (DBG_ACTIVE()) SERIAL.print(x); } while (0)
+  #define DBG_PRINTF(...)  do { if (DBG_ACTIVE()) SERIAL.printf(__VA_ARGS__); } while (0)
+  #define DBG_PRINTLN(x)   do { if (DBG_ACTIVE()) SERIAL.println(x); } while (0)
+#else
+  #define DBG_PRINT(x)     do {} while (0)
+  #define DBG_PRINTF(...)  do {} while (0)
+  #define DBG_PRINTLN(x)   do {} while (0)
+#endif
+
+#define FW_VERSION "1.7"
+
+const long INV_BAUD = 2400;   // скорость обмена с PI30 — фиксирована протоколом
 
 #ifndef LED_BUILTIN
   #define LED_BUILTIN 2
 #endif
 
-// ---------------- ячейки EEPROM ----------------
-// Формат каждой ячейки: [0]=длина строки, [1..]=символы.
-// Лимиты подобраны так, чтобы строка не переполнила следующую ячейку:
-//   ssid : байты [0..19]   (макс. 19 симв., PASS_ADDR-2)
-//   pass : байты [20..39]  (макс. 19 симв.)
-//   bpwd : байты [40..49]  (макс. 9 симв.)
-//          ВАЖНО: bpwd ограничен 9 символами (40+1+9=50), иначе затрёт байт длины
-//          токена, который лежит сразу на адресе TOKEN_ADDR=50.
-//   token: байты [50..96]  (макс. 46 симв. — стандартная длина TG-токена)
-#define SSID_ADDR      0
-#define PASS_ADDR     20
-#define BOT_PASSWORD_ADDR 40
-#define TOKEN_ADDR    50
+// ---------------- параметры контроля по часам ----------------
+// 6:00–22:00 -> DAY, 22:00–6:00 -> NIGHT. Границы: ровно 6:00 уже DAY,
+// ровно 22:00 уже NIGHT.
+#define DAY_HOUR_START   6
+#define NIGHT_HOUR_START 22
 
-// Часовой пояс для localtime()/расписания: CET с летним переходом (ЕС-правила).
-// "CET-1CEST,M3.5.0,M10.5.0/3" = последнее вскр. марта 02:00 -> CEST, последнее вскр. октября 03:00 -> CET.
-#define MYTZ "CET-1CEST,M3.5.0,M10.5.0/3"
+// Период контроля (v1.5): каждые 5 мин читаем QPIRI и сверяем [16]=POP, [17]=PCP,
+// [13]=MUCHGC с нормой времени; при несоответствии — ОДНА попытка переключения.
+#define CHECK_INTERVAL_MS 300000UL
 
-// 0 — использовать встроенный сертификат Telegram из AsyncTelegram2.h (telegram_cert);
-// 1 — свой CA-сертификат (не используется)
-#define USE_CLIENTSSL 0
+// ---------------- Fanus: инверсия кодов PCP (v1.6) ----------------
+// У инвертора Fanus коды меню PCP работают наоборот относительно PI30:
+// PCP02 ведёт себя как OSO (заряд только от солнца), PCP03 — как SNU (сеть+солнце).
+// При стандартных кодах такой инвертор получает перепутанные режимы (ночью = OSO).
+// Для сборки под Fanus поставь PCP_INVERTED в 1: applyScenario() пошлёт
+// инвертированные PCP-команды, а checkDayNightByTime() будет ждать соответствующих
+// значений [17]. POP и MUCHGC инверсией не затронуты (на Fanus проверен только PCP).
+#define PCP_INVERTED 1   // 0 = PI30 (стандарт: DAY=PCP03/OSO, NIGHT=PCP02/SNU)
+                         // 1 = Fanus (коды наоборот: DAY=PCP02, NIGHT=PCP03)
 
-// Режимы работы. "Или веб, или Telegram" — одновременно не поднимаем (экономия памяти):
-//   TRY_TG    — стартовая попытка: Wi-Fi STA + подключение к боту;
-//   TG_ACTIVE — всё работает через Telegram, веб-сервер НЕ аллоцируется;
-//   AP_CONFIG — Telegram не поднялся: точка доступа SOLAR1 + веб на 10.10.1.1.
-enum AppMode : uint8_t {
-  MODE_TRY_TG = 0,
-  MODE_TG_ACTIVE,
-  MODE_AP_CONFIG
-};
+// ---------------- веб-очереди команд ----------------
+// Обработчики веб-сервера могут исполняться в контексте SYS, где долгие операции
+// опасны — обработчик лишь ставит флаг и мгновенно отвечает; исполнение в loop().
+volatile int8_t gScenarioPending = 0;   // 1=DAY, -1=NIGHT, 0=нет задачи
+String gScenarioResult = "";            // последний результат сценария — для веб
+// последний валидный ответ инвертора (текст) для страницы
+static String gLastInvRaw = "";
+static String gLastInvRawAt = "";
+uint32_t gScenarioResultMs = 0;
 
-static const int MAX_TG_ATTEMPTS = 5;          // сколько попыток STA+TG при старте
-static const uint32_t TG_INTERVAL_MS = 2000;   // пауза между попытками, мс
-static const uint32_t TG_OFFLINE_RESET_MS = 60000; // порог «офлайн» (только для лога, с v1.4 без рестарта)
+volatile bool gStatusPending = false;   // запрос QPIGS из веб
+String gStatusResult = "";
+uint32_t gStatusResultMs = 0;
+String gRawCmdPending = "";             // непустой = поставлен в очередь текстовая команда
+String gMuchgcPending = "";             // непустой = в очереди "MUCHGCxxx" (макс. ток заряда от сети)
+String gMuchgcResult = "";              // результат последней установки — показывается до следующей смены
+volatile bool gCheckPending = false;    // принудительный цикл проверки (?chk=1)
+// флаги удачного переключения (сутки года, когда применено успешно)
+static uint16_t gDayAppliedYday   = 0xFFFF;
+static uint16_t gNightAppliedYday = 0xFFFF;
+static bool gLastApplyOk = false;
 
-AppMode appMode = MODE_TRY_TG;
-unsigned long lastTelegramAttempt = 0;
-bool telegramInitialized = false;
-unsigned long tgLastConnected = 0;
-bool apStarted = false;
-bool ntpStarted = false;
-boolean wifi_flag = 0;
+// STA-учётка из веб-формы, хранится в flash (EEPROM, поля по 64 байта)
+#define STA_DEF_SSID "ya"
+#define STA_DEF_PASS "1111222233334444ya"
+#define STA_EEP_SSID_OFF 0
+#define STA_EEP_PASS_OFF 64
+static String eepromStr(int off) {
+  String v;
+  for (int i = 0; i < 64; i++) {
+    char c = (char)EEPROM.read(off + i);
+    if (c < 32 || c > 126) break;
+    v += c;
+  }
+  return v;
+}
+static void eepromPut(int off, const String& v) {
+  for (int i = 0; i < 64; i++) EEPROM.write(off + i, i < (int)v.length() ? (uint8_t)v[i] : 0);
+}
+static String gStaSsid = "";
+static String gStaPass = "";
+static int gStaState = 0;   // 0=не настроен, 1=connecting, 2=connected(IP), 3=fail/lost
+String gRawCmdResult = "";
+uint32_t gRawCmdResultMs = 0;
 
-// ---------------- TLS-клиент (платформозависимый) ----------------
-#ifdef ESP32
-  WiFiClientSecure client;
-#else
-  BearSSL::WiFiClientSecure client;
-  BearSSL::Session session;
-  BearSSL::X509List cert(telegram_cert);   // telegram_cert из AsyncTelegram2.h
-#endif
-AsyncTelegram2 myBot(client);
 AsyncWebServer server(80);
 
-// ---------------- конфиг из EEPROM / формы ----------------
-// Живые копии значений, прочитанных из EEPROM при старте (eeprom_read()).
-String ssid = "", pass = "", bot_password = "";
-uint64_t ya_userid = 170630879;      // разрешённый пользователь Telegram (ему шлются отчёты расписания)
-int bot_master_password = 56491;     // второй вариант авторизации (одноразовый «мастер-ключ»)
-
-// Токен бота: стандартная длина TG-токена 46 симв + '\0' = буфер 47.
-// Значение по умолчанию перезаписывается из EEPROM при старте (eeprom_read()).
-// ВНИМАНИЕ: реальный токен лучше держать только в EEPROM/веб-форме, а не в коде.
-char token[47] = "1326598123:AAFV0IioZxXMQy2rsdyc8_ZlmSs9AUk_-v0";
-String inputMessage = "";   // (не используется — оставлено для совместимости с базой)
-
 // Имена параметров веб-форм (имя поля <input name=...> -> ключ в /get_uart):
-const char* PARAM_SSID   = "SSID";
-const char* PARAM_PASS   = "PASS";
-const char* PARAM_BPW    = "BOT_PASSWORD";
-const char* PARAM_TOKEN  = "TOKEN";
 const char* PARAM_DAY    = "day";
 const char* PARAM_NIGHT  = "night";
 const char* PARAM_RAWCMD = "rawcmd";
+const char* PARAM_MUCHGC = "muchgc";    // макс. ток заряда от сети (амперы, п.11)
 const char* PARAM_HOUR   = "hour";
 const char* PARAM_MINUTE = "minute";
 
 // ---------------- прототипы ----------------
 void setupWebRoutes();
-void startProvisioning();
-void initStartupMode();
-void eeprom_read();
-void eeprom_init();
-bool telega0();
-void telega1();
-static void checkDayNightSchedule();
+void startAP();
+static void checkDayNightByTime();
 
-static void ee_write_str(uint8_t addr, const String& val);
-static void ee_write_token(uint8_t addr, const String& val);
-static bool parseWifiTokenCmd(const String& text,
-                              String& outSsid, String& outPass,
-                              String& outBotPass, String& outToken);
+// ---------------- время: DS1307 (RTClib) или RTC_Millis-фолбэк ----------------
+// Приоритет: NTP > DS1307 > manual(millis). Как в базе growatt_rtc.
+static bool manual_time_set = false;
+static RTC_Millis rtcMillis;
 
-// ---------------- время / часы ----------------
-// Последний известный «сейчас» из серверного времени Telegram (UTC, unix-секунды).
-// Обновляется в telega1() при каждом входящем сообщении (msg.date) — это ещё один
-// источник реального времени besides NTP. 0 = ещё не было ни одного сообщения.
-uint32_t tg_now = 0;
+static uint8_t gTimeSource = 0;   // 0=нет, 1=DS1307, 2=manual(millis), 3=NTP
+#define TZ_OFFSET_SEC (1 * 3600)  // локаль CET (UTC+1)
+static bool gNtpSynced = false;   // защёлкивается навсегда после первой синхры
+static bool gNtpStarted = false;
+static RTC_DS1307 rtc;            // конструктор пуст — безопасен до setup()
+static bool gRtcPresent = false;  // результат rtc.begin() (проба адреса 0x68)
 
-// локальное время по MYTZ: "DD.MM.YYYY HH:MM:SS"; если синхронизации нет — "(no-sync)"
+static uint32_t virtualNow() {
+  if (gNtpSynced) {                         // NTP — главный источник навсегда
+    gTimeSource = 3;
+    return (uint32_t)time(NULL);
+  }
+  if (gRtcPresent && rtc.isrunning()) {     // DS1307 есть и идёт — его время главное
+    gTimeSource = 1;
+    return rtc.now().unixtime();
+  }
+  if (!manual_time_set) {                   // чипа нет и вручную ничего не задано
+    gTimeSource = 0;
+    return 0;
+  }
+  gTimeSource = 2;                          // ручной ввод + счёт RTC_Millis
+  return rtcMillis.now().unixtime();
+}
+
+// установка ручного времени из веб-формы (часы, минуты)
+static void setManualTime(uint8_t hour, uint8_t minute) {
+  rtcMillis.adjust(DateTime(2026, 12, 13, hour, minute, 0));
+  manual_time_set = true;
+}
+
+// локальное время по unix-времени: "DD.MM.YYYY HH:MM:SS"; если нет — "(no-sync)"
 static String fmtLocal(uint32_t unix) {
   static char buf[24];
   if (!unix) return String("(no-sync)");
   time_t t = (time_t)unix;
-  struct tm *tmv = localtime(&t);   // часовой пояс задан configTzTime(MYTZ,...)
+  struct tm *tmv = localtime(&t);
   snprintf(buf, sizeof(buf), "%02d.%02d.%04d %02d:%02d:%02d",
            tmv->tm_mday, tmv->tm_mon + 1, tmv->tm_year + 1900,
            tmv->tm_hour, tmv->tm_min, tmv->tm_sec);
@@ -237,23 +304,20 @@ static String uptimeStr() {
   return String(buf);
 }
 
-// ================= VOLTRONIC PI30: ПРОТОКОЛ ОБМЕНА =================
-// (перенесено из voltronic_sendwithcrc.ino v4.1; логика не менялась)
-//
-// Кадр команды:  <CMD-ascii> + <CRC_hi> + <CRC_lo> + <\r>
-// Пример: "POP00" + 2 байта CRC + 0x0D.
-// Ответ инвертора: многострочный ASCII, заканчивается строкой с (ACK...OK) или (NAK...).
+// ================= VOLTRONIC PI30: ПРОТОКОЛ ОБМЕНА (ASCII) =================
+// Кадр команды: <CMD-ascii> + CRC_hi + CRC_lo + 0x0D.
+// Ответ записи: "(ACK..." / "(NAK..."; ответ чтения: "(" + payload + CRC(2) + 0x0D.
+// CRC-16/XMODEM (полином 0x1021, начальное значение 0); "костыль" Voltronic:
+// байты CRC, равные 0x0A/0x0D/0x28, инкрементируются на +1.
 
-#define RESPONSE_BUFFER_MAX 480     // общий максимум длины ответа инвертора (запас под QPI/QMOD)
+#define RESPONSE_BUFFER_MAX 480     // максимум длины принимаемого ответа (QPIRI ~98 б)
+#define MAX_CMD_LEN 16              // самая длинная команда протокола: MNCHGC030 (9) + запас
 
-// CRC-16/XMODEM (полином 0x1021, начальное значение 0) по ASCII-команде.
-// "Костыль" Voltronic: если какой-то из байтов CRC получился 0x0A, 0x0D или 0x28 —
-// инкрементируем его на +1 (прошивка инвертора отвергает такие CRC; обходной путь,
-// найденный сообществом PI30 — см. voltronic_pi30.md).
+// CRC-16/XMODEM по ASCII-команде + "костыль" Voltronic.
 static void getVoltronicCRC(const char* cmd, uint8_t* crcOut) {
   uint16_t crc = 0x0000;
-  for (int i = 0; cmd[i] != '\0'; i++) {
-    crc ^= ((uint16_t)cmd[i] << 8);
+  for (size_t i = 0; cmd[i]; i++) {
+    crc ^= ((uint16_t)(uint8_t)cmd[i] << 8);
     for (uint8_t j = 0; j < 8; j++) {
       if (crc & 0x8000) crc = (crc << 1) ^ 0x1021;
       else              crc <<= 1;
@@ -261,304 +325,419 @@ static void getVoltronicCRC(const char* cmd, uint8_t* crcOut) {
   }
   crcOut[0] = (crc >> 8) & 0xFF;    // старший байт первым (порядок в кадре)
   crcOut[1] = crc & 0xFF;
-  for (int i = 0; i < 2; i++) {     // применяем "костыль" Voltronic
-    if (crcOut[i] == 0x0A || crcOut[i] == 0x0D || crcOut[i] == 0x28) crcOut[i]++;
-  }
+  if (crcOut[0] == 0x0A || crcOut[0] == 0x0D || crcOut[0] == 0x28) crcOut[0]++;
+  if (crcOut[1] == 0x0A || crcOut[1] == 0x0D || crcOut[1] == 0x28) crcOut[1]++;
 }
 
-// Собирает полный кадр в packet[]: команда + CRC_hi + CRC_lo + \r (0x0D).
-// Возвращает полную длину кадра. Буфер packet должен быть >= strlen(cmd)+3.
-static size_t buildCommand(const char* cmd, uint8_t* packet) {
+// Собирает полный кадр в pkt[]: команда + CRC_hi + CRC_lo + 0x0D.
+// Возвращает длину кадра или 0 (команда слишком длинная).
+static size_t buildCommand(const char* cmd, uint8_t* pkt, size_t maxLen) {
+  size_t cmdLen = strlen(cmd);
+  if (cmdLen == 0 || cmdLen + 3 > maxLen) return 0;
+  memcpy(pkt, cmd, cmdLen);
   uint8_t crc[2];
   getVoltronicCRC(cmd, crc);
-  size_t cmdLen = strlen(cmd);
-  for (size_t i = 0; i < cmdLen; i++) packet[i] = cmd[i];
-  packet[cmdLen]     = crc[0];
-  packet[cmdLen + 1] = crc[1];
-  packet[cmdLen + 2] = 0x0D;
+  pkt[cmdLen]     = crc[0];
+  pkt[cmdLen + 1] = crc[1];
+  pkt[cmdLen + 2] = 0x0D;
   return cmdLen + 3;
 }
 
+// Пауза с периодическим кормлением watchdog и yield — долгие ожидания
+// не должны ронять чип по watchdog.
+static void safeDelay(uint32_t ms) {
+  uint32_t t0 = millis();
+  while ((uint32_t)(millis() - t0) < ms) {
+#ifdef ESP8266
+    ESP.wdtFeed();
+    esp_yield();
+#else
+    yield();
+#endif
+    delay(1);
+  }
+}
+
 // Вычитывает ВЕСЬ ответ инвертора из UART в buf[].
-// Два лимита времени:
-//   TOTAL_WINDOW_MS = 4000 — жёсткое окно: после 4 с считаем ответ законченным;
-//   EARLY_GAP_MS    = 1200 — ранний выход: если после первого байта тишина >=1.2 с,
-//                            ответ закончился раньше (порог заведомо больше реальных
-//                            межстрочных пауз PI30 -> не режет legit-ответы, но отсекает
-//                            шумовой хвост от линии/MAX3232).
+// EARLY_GAP_MS = 2000 — ранний выход по тишине после последнего байта;
+// TOTAL_WINDOW_MS = 5000 — жёсткое окно (проверенные значения для QPIRI/QPIGS).
 // Возвращает число принятых байт (0 = TIMEOUT).
 static size_t drainResponse(uint8_t* buf, size_t maxLen) {
   unsigned long tStart = millis();
-  const uint32_t EARLY_GAP_MS    = 1200;
-  const uint32_t TOTAL_WINDOW_MS = 4000;
+  const uint32_t EARLY_GAP_MS    = 2000;
+  const uint32_t TOTAL_WINDOW_MS = 5000;
   size_t n = 0; bool got = false; unsigned long lastByte = tStart;
   while ((millis() - tStart) < TOTAL_WINDOW_MS && (n < maxLen)) {
     if (SEERIAL.available()) { buf[n++] = SEERIAL.read(); lastByte = millis(); got = true; }
     else if (got && (millis() - lastByte) >= EARLY_GAP_MS) break;
-    else delay(1);   // yield-friendly пауза (на ESP32/8266 delay(1) даёт yield)
+    else {
+#ifdef ESP8266
+      ESP.wdtFeed();
+      esp_yield();
+#else
+      yield();
+#endif
+      delay(1);
+    }
   }
   return n;
 }
 
-// Отправка ОДНОЙ произвольной команды (одна попытка, без повторов).
-// Возвращает СЫРОЙ ответ инвертора (trim по краям) или "TIMEOUT".
-static String sendInvCmd(const char* cmdStr) {
-  uint8_t pkt[64];                             // кадр: команда до 61 символа + CRC + \r
-  size_t len = buildCommand(cmdStr, pkt);
-
-  SERIAL.printf("[inv] -> %s\n", cmdStr);      // лог отправляемой команды
-  while (SEERIAL.available()) SEERIAL.read();   // очистка RX от хвостов предыдущего ответа
-  SEERIAL.write(pkt, len);                      // отправка кадра целиком
-
-  uint8_t buf[RESPONSE_BUFFER_MAX];
-  size_t n = drainResponse(buf, sizeof(buf));
-  if (n == 0) { SERIAL.println("[inv] TIMEOUT"); return String("TIMEOUT"); }
-
-  String resp; resp.reserve(n + 4);
-  for (size_t i = 0; i < n; i++) resp += (char)buf[i];
-  resp.trim();                                  // убрать \r\n по краям для читаемости в TG
-  SERIAL.print("[inv] <- "); SERIAL.println(resp.c_str());
-  return resp;
+// Переводит сырые байты ответа в читаемый текст: печатные символы как есть,
+// непечатные (CRC, 0x0D) — как <XX>. Для показа на веб-странице и в логе.
+static String printableOf(const uint8_t* buf, size_t n) {
+  String s; s.reserve(n + 8);
+  for (size_t i = 0; i < n; i++) {
+    uint8_t c = buf[i];
+    if (c >= 0x20 && c <= 0x7E) s += (char)c;
+    else { char h[8]; snprintf(h, sizeof(h), "<%02X>", c); s += h; }
+  }
+  return s;
 }
 
-// Команда с повторами: до INV_MAX_TRIES попыток ИЛИ до подтверждения (ACK),
-// интервал INV_RETRY_MS = 3 сек. Возвращает true, если в итоге получен ACK.
-// Худший случай одной команды: 20 * (4 с окно приёма + 3 с пауза) ~ 140 секунд.
-#define INV_MAX_TRIES 20
-#define INV_RETRY_MS  3000
+// Ответы записи: "(ACK..." — успех, "(NAK..." — отказ инвертора.
+static bool respIsAck(const uint8_t* buf, size_t n) {
+  return n >= 4 && buf[0] == '(' && buf[1] == 'A' && buf[2] == 'C' && buf[3] == 'K';
+}
+static bool respIsNak(const uint8_t* buf, size_t n) {
+  return n >= 4 && buf[0] == '(' && buf[1] == 'N' && buf[2] == 'A' && buf[3] == 'K';
+}
 
-// lastResp — выходной параметр: последний сырой ответ (для отчёта при FAIL)
-static bool sendInvCmdRetry(const char* cmdStr, String& lastResp) {
-  for (int i = 1; i <= INV_MAX_TRIES; i++) {
-    lastResp = sendInvCmd(cmdStr);
-    if (lastResp.indexOf("(ACK") >= 0) {
-      SERIAL.printf("[inv] %s ACK after %d try/tries\n", cmdStr, i);
-      return true;
-    }
-    SERIAL.printf("[inv] %s no ACK (try %d/%d), retry in %d s\n",
-                  cmdStr, i, INV_MAX_TRIES, INV_RETRY_MS / 1000);
-    delay(INV_RETRY_MS);
+// Валидность команды для отправки в линию: команды Voltronic — заглавные буквы,
+// цифры и точка (пороговые PBCVxx.x и т.п.), длина 1..MAX_CMD_LEN.
+// ПРОД: в общую линию (ESP8266) шлются ТОЛЬКО валидные команды — мусор на шину
+// не отправляется ни при каком пути (web/расписание/статус).
+static bool isValidCmd(const char* cmd) {
+  size_t n = strlen(cmd);
+  if (n == 0 || n > MAX_CMD_LEN) return false;
+  for (size_t i = 0; i < n; i++) {
+    char c = cmd[i];
+    if (!((c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.')) return false;
   }
+  return true;
+}
+
+// Отправка команды + приём ответа. Возвращает число байт ответа (0 = TIMEOUT).
+static size_t sendVoltronicRaw(const char* cmd, uint8_t* buf, size_t maxLen) {
+  if (!isValidCmd(cmd)) {
+    DBG_PRINTF("[inv] REJECT invalid command (not sent to line): %s\n", cmd);
+    return 0;
+  }
+  uint8_t pkt[MAX_CMD_LEN + 4];
+  size_t len = buildCommand(cmd, pkt, sizeof(pkt));
+  if (!len) { DBG_PRINTLN("[inv] bad command (empty or too long)"); return 0; }
+
+  DBG_PRINT("[inv] -> "); DBG_PRINTLN(cmd);
+  while (SEERIAL.available()) SEERIAL.read();   // очистка RX от хвостов прошлого
+  SEERIAL.write(pkt, len);
+  size_t n = drainResponse(buf, maxLen);
+  if (n == 0) { DBG_PRINTLN("[inv] TIMEOUT"); return 0; }
+
+  String resp = printableOf(buf, n);
+  DBG_PRINT("[inv] <- "); DBG_PRINTLN(resp.c_str());
+  gLastInvRaw = resp;
+  gLastInvRawAt = fmtLocal(virtualNow());
+  return n;
+}
+
+// Извлекает поля ответа чтения "(" + payload + CRC(2) + 0x0D: печатные символы
+// после '(' до первого непечатного (CRC), разбивка по пробелам.
+// Возвращает число полей (0 — кадр не является ответом чтения).
+static size_t extractFields(const uint8_t* buf, size_t n, String f[], size_t maxF) {
+  if (n < 2 || buf[0] != '(') return 0;
+  String payload;
+  payload.reserve(n);
+  for (size_t i = 1; i < n; i++) {
+    uint8_t c = buf[i];
+    if (c < 0x20 || c > 0x7E) break;   // CRC / конец кадра
+    payload += (char)c;
+  }
+  size_t cnt = 0; int start = -1;
+  for (size_t i = 0; i <= payload.length() && cnt < maxF; i++) {
+    if (i < payload.length() && payload[i] != ' ') {
+      if (start < 0) start = (int)i;
+    } else if (start >= 0) {
+      f[cnt++] = payload.substring(start, i);
+      start = -1;
+    }
+  }
+  return cnt;
+}
+
+// Одна отправка команды записи (v1.5: повторы убраны — авто-контроль каждые 5 мин
+// сам повторит при несоответствии настроек; ретраи внутри команды не нужны).
+// Возвращает true только при "(ACK"; lastResp — ответ инвертора или "TIMEOUT".
+static bool sendInvCmd(const char* cmd, String& lastResp) {
+  static uint8_t buf[RESPONSE_BUFFER_MAX];   // static — экономия стека
+  size_t n = sendVoltronicRaw(cmd, buf, sizeof(buf));
+  if (n == 0) {
+    lastResp = "TIMEOUT";
+    DBG_PRINTF("[inv] %s TIMEOUT\n", cmd);
+    return false;
+  }
+  lastResp = printableOf(buf, n);
+  if (respIsAck(buf, n)) {
+    DBG_PRINTF("[inv] %s ACK\n", cmd);
+    lastResp = String(cmd) + ": ACK";
+    return true;
+  }
+  if (respIsNak(buf, n)) DBG_PRINTF("[inv] %s NAK (отказ инвертора)\n", cmd);
   return false;
 }
 
-// Сценарий DAY/NIGHT — пара команд, меняющих режим инвертора:
-//   DAY   = POP02 (посылка в сеть) + PCP03 (заряд от сети ~14А)
-//   NIGHT = POP00 (стоп посылки)   + PCP00 (заряд от сети выключен)
-// Каждая команда: до 20 попыток через 3 сек или до ACK.
-// Цепочка обрывается: вторая команда не отправляется, если первая так и не получила ACK.
-// Возвращает текст отчёта (строки "POPxx: OK/FAIL/skipped") для TG/веба.
+// Короткий отчёт телеметрии для веб-страницы: QPIGS.
+// Поля (из parse_QPIGS.ino): [0] сеть V, [6] нагрузка %, [8] АКБ V,
+// [9] ток заряда АКБ A, [10] SOC %, [11] температура C.
+static String voltronicStatusText() {
+  static uint8_t buf[RESPONSE_BUFFER_MAX];
+  size_t n = sendVoltronicRaw("QPIGS", buf, sizeof(buf));
+  if (n == 0) return "Status: TIMEOUT";
+  String f[24];
+  size_t cnt = extractFields(buf, n, f, 24);
+  if (cnt < 12) return "Status: unexpected reply (" + printableOf(buf, n) + ")";
+  String s;
+  s += "Grid: " + f[0] + " V\n";
+  s += "Load: " + f[6] + " %\n";
+  s += "Bat: " + f[8] + " V, charge " + f[9] + " A\n";
+  s += "SOC: " + f[10] + " %\n";
+  s += "Temp: " + f[11] + " C";
+  return s;
+}
+
+// Сценарий DAY/NIGHT — пара команд Voltronic (как в voltronic_daynight_test):
+//   DAY   = POP02 (SBU: солнце->АКБ->сеть, посылка разрешена) + PCP03 (OSO: только солнце)
+//            + MUCHGC002 (макс. ток заряда от сети 2А);
+//   NIGHT = POP00 (UTI: стоп посылки)                        + PCP02 (SNU: солнце+сеть;
+//            ночью — заряд от сети) + MUCHGC040 (макс. ток заряда от сети 40А).
+//   PCP00 (CU) в прошивке PI30 отсутствует: ACK есть, эффект нулевой (live-тест
+//   14.12.2026: после PCP00 поле [17] QPIRI не изменилось) — поэтому SNU.
+// Каждая команда — ОДНА отправка (v1.5); между командами пауза 1500 мс
+// (стабилизация настроек инвертором, не повтор).
 static String applyScenario(bool day) {
-  String report, r1;
-  bool ok1 = sendInvCmdRetry(day ? "POP02" : "POP00", r1);
-  const char* cmd1 = day ? "POP02" : "POP00";
-  report += String(cmd1) + ": " + (ok1 ? "OK" : ("FAIL after " + String(INV_MAX_TRIES) + " tries [" + r1 + "]")) + "\n";
+  const char* popCmd = day ? "POP02" : "POP00";
+  // Fanus (PCP_INVERTED 1): коды PCP инвертированы — PCP02 -> OSO, PCP03 -> SNU,
+  // поэтому команды меняются местами, чтобы сохранить функциональный смысл
+  // (день = только солнце, ночь = сеть+солнце). PI30 (PCP_INVERTED 0): NIGHT = SNU
+  // (PCP00 в прошивке нет).
+  const char* pcpCmd = PCP_INVERTED ? (day ? "PCP02" : "PCP03")   // Fanus
+                                    : (day ? "PCP03" : "PCP02");  // PI30
+  // v1.7: MUCHGC (ток заряда от сети) УБРАН из DAY/NIGHT по просьбе — строки
+  // закомментированы (не удалены), вдруг потом понадобятся:
+  // const char* gcCmd = day ? "MUCHGC002" : "MUCHGC040";
 
-  if (!ok1) {
-    const char* cmd2 = day ? "PCP03" : "PCP00";
-    report += String(cmd2) + ": skipped (" + cmd1 + " no ACK)\n";
-    return report;
+  String lastResp;
+  bool ok1 = sendInvCmd(popCmd, lastResp);
+  safeDelay(1500);   // пауза между командами сценария (как в solar_voltronic_v1 v1.6)
+  bool ok2 = ok1 ? sendInvCmd(pcpCmd, lastResp) : false;
+  // safeDelay(1500);
+  // bool ok3 = (ok1 && ok2) ? sendInvCmd(gcCmd, lastResp) : false;   // MUCHGC отключён
+  bool ok = ok1 && ok2;
+
+  gLastApplyOk = ok;
+  if (ok) {
+    struct tm lt; time_t t = (time_t)virtualNow(); localtime_r(&t, &lt);
+    if (day) gDayAppliedYday = (uint16_t)lt.tm_yday;
+    else     gNightAppliedYday = (uint16_t)lt.tm_yday;
   }
-
-  delay(1500);   // пауза между командами сценария (v1.6: было 500 мс — даём инвертору осесться)
-  String r2;
-  bool ok2 = sendInvCmdRetry(day ? "PCP03" : "PCP00", r2);
-  const char* cmd2 = day ? "PCP03" : "PCP00";
-  report += String(cmd2) + ": " + (ok2 ? "OK" : ("FAIL after " + String(INV_MAX_TRIES) + " tries [" + r2 + "]")) + "\n";
-  return report;
+  String rep = String(popCmd) + "=" + (ok1 ? "ACK" : "FAIL") + " + " +
+               pcpCmd + "=" + (ok2 ? "ACK" : (ok1 ? "FAIL" : "skipped")) +
+               " [" + lastResp + "]";
+  // MUCHGC отключён в v1.7 (см. выше)
+  return (ok ? "OK: " : "FAIL: ") + rep;
 }
 
-// ---------------- виртуальные часы: NTP -> ручной ввод -> нет времени ----------------
-// Приоритет: 1) NTP (интернет); 2) вручную внесённые через веб часы+минуты,
-// дальше время ведётся от millis(); 3) ничего — расписание молчит.
-static bool     manual_time_set = false;
-static uint32_t manual_epoch    = 0;   // «unix»-значение в момент установки
-static unsigned long manual_ms  = 0;   // millis() в момент установки
-
-// Якорь для ручного времени: фиксированный unix (13.09.2020, воскресенье).
-// Реальная дата не важна — важны сутки: через 86400 с якорь сам сдвинется на
-// следующий день, поэтому tm_yday-защита расписания продолжает работать.
-#define MANUAL_EPOCH_ANCHOR 1599945600u
-
-static uint32_t virtualNow() {
-  time_t ntp = time(nullptr);
-  if (ntp > 1600000000) return (uint32_t)ntp;          // NTP приоритетнее
-  if (!manual_time_set) return 0;                      // времени нет вообще
-  return manual_epoch + (millis() - manual_ms) / 1000; // ручной ввод + счёт от millis()
-}
-
-// установка ручного времени из веб-формы (часы, минуты)
-static void setManualTime(uint8_t hour, uint8_t minute) {
-  manual_epoch = MANUAL_EPOCH_ANCHOR + (uint32_t)hour * 3600u + (uint32_t)minute * 60u;
-  manual_ms    = millis();
-  manual_time_set = true;
-}
-
-// ---------------- расписание DAY/NIGHT по времени (NTP или ручной ввод) ----------------
-// 06:00 -> DAY, 22:00 -> NIGHT (локальное время MYTZ). По одному разу в сутки.
-static void checkDayNightSchedule() {
-  if (appMode != MODE_TG_ACTIVE) return;
-
+// ---------------- контроль DAY/NIGHT по часам (такт 5 мин, v1.5) ----------------
+// Каждые CHECK_INTERVAL_MS (5 мин) читаем QPIRI и сверяем поля [16]=POP, [17]=PCP
+// и [13]=MUCHGC с нормой текущего времени:
+//   6:00–22:00  -> DAY:   POP=2 (POP02 SBU), PCP=3 (PCP03 OSO), MUCHGC=2А
+//   22:00–6:00  -> NIGHT: POP=0 (POP00 UTI), PCP=2 (PCP02 SNU), MUCHGC=40А
+// При несоответствии — ОДНА попытка переключения (без повторов): не вышло —
+// следующая попытка через 5 мин. Окон и суточных защёлок больше нет (v1.5).
+static void checkDayNightByTime() {
   uint32_t now = virtualNow();
-  if (!now) return;                           // нет ни NTP, ни ручного времени — ждём
+  if (!now) {
+    DBG_PRINTLN("[check] no time set — skip (set clock on web page)");
+    return;
+  }
 
   struct tm lt;
   time_t tnow = (time_t)now;
   localtime_r(&tnow, &lt);
 
-  static int lastDayYday = -1, lastNightYday = -1;
+  bool day = (lt.tm_hour >= DAY_HOUR_START && lt.tm_hour < NIGHT_HOUR_START);
 
-  if (lt.tm_hour == 6 && lt.tm_min == 0 && lastDayYday != lt.tm_yday) {
-    lastDayYday = lt.tm_yday;
-    SERIAL.println("[sched] 06:00 -> DAY");
-    String rep = applyScenario(true);
-    myBot.sendTo(ya_userid, String("DAY @ ") + fmtLocal(now) + "\n" + rep);
+  int expPop = day ? 2 : 0;   // POP: DAY=2 (POP02 SBU), NIGHT=0 (POP00 UTI)
+  // Fanus: предполагается, что QPIRI [17] отражает номер отправленного кода как есть
+  // (raw-код), поэтому при PCP_INVERTED ожидаемые значения тоже меняются местами.
+  // При подключении Fanus сверить эмпирически: послать PCP02/PCP03 и прочитать [17].
+  int expPcp = PCP_INVERTED ? (day ? 2 : 3)    // Fanus
+                            : (day ? 3 : 2);   // PI30: DAY=3 (PCP03 OSO), NIGHT=2 (PCP02 SNU)
+  // int expGc = day ? 2 : 40;  // v1.7: MUCHGC исключён из сверки (DAY/NIGHT)
+
+  // чтение фактических настроек: QPIRI, поля [16]=POP, [17]=PCP
+  static uint8_t buf[RESPONSE_BUFFER_MAX];
+  size_t n = sendVoltronicRaw("QPIRI", buf, sizeof(buf));
+  if (n == 0) {
+    DBG_PRINTLN("[check] QPIRI timeout — skip this cycle");
+    return;
   }
-  if (lt.tm_hour == 22 && lt.tm_min == 0 && lastNightYday != lt.tm_yday) {
-    lastNightYday = lt.tm_yday;
-    SERIAL.println("[sched] 22:00 -> NIGHT");
-    String rep = applyScenario(false);
-    myBot.sendTo(ya_userid, String("NIGHT @ ") + fmtLocal(now) + "\n" + rep);
+  String f[26];
+  size_t cnt = extractFields(buf, n, f, 26);
+  if (cnt < 18) {
+    DBG_PRINTLN("[check] unexpected QPIRI reply — skip this cycle");
+    return;
   }
+  int curPop = f[16].toInt();
+  int curPcp = f[17].toInt();
+  int curGc  = f[13].toInt();   // макс. ток заряда от сети (амперы)
+
+  DBG_PRINTF("[check] %02d:%02d -> %s (expect POP=%d PCP=%d GC=%d, actual POP=%d PCP=%d GC=%d)\n",
+             lt.tm_hour, lt.tm_min, day ? "DAY" : "NIGHT", expPop, expPcp, curPop, curPcp, curGc);
+
+  if (curPop == expPop && curPcp == expPcp) {   // v1.7: сверка только POP+PCP (MUCHGC исключён)
+    DBG_PRINTLN("[check] settings match — nothing to do");
+    return;
+  }
+
+  DBG_PRINTLN("[check] MISMATCH -> one switch attempt");
+  String rep = applyScenario(day);   // ОДНА попытка (v1.5): следующий контроль через 5 мин
+  uint32_t vn = virtualNow();
+  gScenarioResult = String(day ? "AUTO DAY @ " : "AUTO NIGHT @ ") + fmtLocal(vn) + "\n" + rep;
+  gScenarioResultMs = millis();
 }
 
-// ---------------- платформенные хелперы ----------------
-#ifdef ESP32
-  static inline uint32_t heapMaxBlock() { return ESP.getMaxAllocHeap(); }
-  static inline void wifiStaOff() { WiFi.disconnect(true, true); }
-  static inline void ntpStart() { configTzTime(MYTZ, "time.google.com", "time.windows.com", "pool.ntp.org"); }
-#else
-  static inline uint32_t heapMaxBlock() { return ESP.getMaxFreeBlockSize(); }
-  static inline void wifiStaOff() { WiFi.disconnect(true); }
-  static inline void ntpStart() { configTime(MYTZ, "time.google.com", "time.windows.com", "pool.ntp.org"); }
-#endif
-
-// ---------------- EEPROM ----------------
-// Заводские настройки: вызывается ТОЛЬКО из веб-кнопки /reset_eeprom (v1.4).
-// Пишет дефолты во все ячейки; применяются после ESP.restart().
-void eeprom_init() {
-  ssid = "ya"; pass = "1111222233334444ya"; bot_password = "123";
-  int len_token = strlen(token);
-  ee_write_token(TOKEN_ADDR, token);
-  ee_write_str(SSID_ADDR, ssid);
-  ee_write_str(PASS_ADDR, pass);
-  ee_write_str(BOT_PASSWORD_ADDR, bot_password);
-}
-
-// Таблица ячеек EEPROM: адрес + максимум символов (без байта длины).
-// Единый источник правды о размерах ячеек — см. карту в #define выше.
-struct EepromCell { uint8_t addr; uint8_t maxLen; };
-static const EepromCell EEPROM_CELLS[] = {
-  { SSID_ADDR,         19 },   // байты [0..19]
-  { PASS_ADDR,         19 },   // байты [20..39]
-  { BOT_PASSWORD_ADDR,  9 },   // байты [40..49] (50 = длина токена!)
-  { TOKEN_ADDR,        46 },   // байты [50..96]
-};
-
-// Безопасная запись строки: [addr]=длина, [addr+1..]=символы.
-// Функция САМА режет строку по размеру ячейки из таблицы — даже если
-// вызывающий забудет обрезку, соседние ячейки не пострадают.
-// commit() — принудительный сброс flash-страницы (ESP32/ESP8266 обязательно).
-static void ee_write_str(uint8_t addr, const String& val) {
-  int maxLen = 0;
-  for (size_t i = 0; i < sizeof(EEPROM_CELLS) / sizeof(EEPROM_CELLS[0]); i++)
-    if (EEPROM_CELLS[i].addr == addr) { maxLen = EEPROM_CELLS[i].maxLen; break; }
-  if (maxLen == 0) maxLen = 9;   // неизвестная ячейка — минимальный безопасный лимит
-  int len = min((int)val.length(), maxLen);
-  EEPROM.write(addr, len);
-  for (int i = 0; i < len; i++) EEPROM.write(addr + 1 + i, (uint8_t)val[i]);
-  EEPROM.commit();
-}
-
-// v1.8: делегируем безопасной ee_write_str() — ячейка TOKEN в таблице = 46.
-static void ee_write_token(uint8_t addr, const String& val) {
-  ee_write_str(addr, val);
-}
-
-// Чтение всех ячеек в живые переменные при старте (setup()).
-// Каждый блок: сначала байт длины, потом символы; длина ограничивается сверху,
-// чтобы повреждённая ячейка не вывела чтение за пределы EEPROM.
-void eeprom_read() {
-  ssid = ""; pass = ""; bot_password = "";
-  char buf[64];
-
-  int ss_len = EEPROM.read(SSID_ADDR); if (ss_len > 63) ss_len = 63;
-  for (int i = 0; i < ss_len; i++) buf[i] = EEPROM.read(SSID_ADDR + 1 + i);
-  buf[ss_len] = 0; ssid = String(buf);
-
-  int pl = EEPROM.read(PASS_ADDR); if (pl > 63) pl = 63;
-  for (int i = 0; i < pl; i++) buf[i] = EEPROM.read(PASS_ADDR + 1 + i);
-  buf[pl] = 0; pass = String(buf);
-
-  int bl = EEPROM.read(BOT_PASSWORD_ADDR); if (bl > 63) bl = 63;
-  for (int i = 0; i < bl; i++) buf[i] = EEPROM.read(BOT_PASSWORD_ADDR + 1 + i);
-  buf[bl] = 0; bot_password = String(buf);
-
-  int tl = EEPROM.read(TOKEN_ADDR); if (tl > 46) tl = 46;
-  for (int i = 0; i < tl; i++) token[i] = (char)EEPROM.read(TOKEN_ADDR + 1 + i);
-  token[tl] = '\0';
-
-  Serial.print("ssid: ");   Serial.println(ssid);
-  Serial.print("pass: ");   Serial.println(pass);
-  Serial.print("bpwd: ");   Serial.println(bot_password);
-  Serial.print("token: ");  Serial.println(token);
-}
-
-void notFound(AsyncWebServerRequest *request) {
-  request->send(404, "text/plain", "Not found");
-}
-
-// ---------------- точка доступа для настройки ----------------
-void startProvisioning() {
-  if (apStarted) return;
-  apStarted = true;
-  appMode = MODE_AP_CONFIG;
-  setupWebRoutes();
-  wifiStaOff();
-  WiFi.mode(WIFI_AP);
+// ---------------- точка доступа для веб-интерфейса ----------------
+void startAP() {
+  WiFi.mode(WIFI_AP_STA);
   IPAddress local_IP(10, 10, 1, 1), gateway(10, 10, 1, 1), subnet(255, 255, 255, 0);
   WiFi.softAPConfig(local_IP, gateway, subnet);
   WiFi.softAP("SOLAR1", "12345678");
+  // поднять STA, если учётка сохранена ранее (иначе — дефолты из кода)
+  EEPROM.begin(128);
+  gStaSsid = eepromStr(STA_EEP_SSID_OFF);
+  gStaPass = eepromStr(STA_EEP_PASS_OFF);
+  if (gStaSsid.length() == 0) gStaSsid = STA_DEF_SSID;
+  if (gStaPass.length() == 0) gStaPass = STA_DEF_PASS;
+  if (gStaSsid.length()) {
+    WiFi.begin(gStaSsid.c_str(), gStaPass.c_str());
+    gStaState = 1;
+    DBG_PRINTF("[sta] connecting to '%s'\n", gStaSsid.c_str());
+  } else {
+    gStaState = 0;
+  }
+  setupWebRoutes();
   server.begin();
-  SERIAL.println("[provision] SoftAP SOLAR1 + web on 10.10.1.1");
+  DBG_PRINTLN("[ap] SoftAP SOLAR1 + web on 10.10.1.1");
 }
 
 // ---------------- веб-страницы и маршруты ----------------
 void setupWebRoutes() {
-  // Главная: статус + DAY/NIGHT + произвольная команда
+  // Главная: статус + DAY/NIGHT + часы + произвольная команда
   server.on("/", HTTP_GET, [](AsyncWebServerRequest *request) {
     String s; s.reserve(1500);
     s += "<!DOCTYPE HTML><html><head><title>SOLAR ESP</title>";
+    s += "<meta charset='utf-8'>";
     s += "<meta name='viewport' content='width=device-width, initial-scale=1'>";
     s += "</head><body style='font-family:sans-serif;'>";
-    s += "<h2>Solar Voltronic Control</h2>";
+    s += "<h2>Solar Voltronic Control (time-based)</h2>";
 
-    IPAddress ip = (appMode == MODE_AP_CONFIG) ? WiFi.softAPIP() : WiFi.localIP();
+    IPAddress ip = WiFi.softAPIP();
     s += "WiFi IP: "; s += ip[0]; s += '.'; s += ip[1]; s += '.'; s += ip[2]; s += '.'; s += ip[3];
     s += "<br>Heap free: "; s += String(ESP.getFreeHeap());
-    s += "<br><a href='/conf'>Настройка</a>";
-    s += "<br><a href='/status'>Обновить статус</a>";
 
     uint32_t vn = virtualNow();
-    s += "<br>Время: "; s += vn ? fmtLocal(vn) : String("(нет — внесите вручную)");
-    s += vn && time(nullptr) > 1600000000 ? " (NTP)" : (manual_time_set ? " (ручное)" : "");
+    s += "<br>Time: ";
+    if (vn) { s += fmtLocal(vn); s += gTimeSource == 3 ? " [NTP]" : (gTimeSource == 1 ? " [DS1307]" : " [manual/millis]"); }
+    else     s += "(none — set manually)";
+    s += manual_time_set ? " (manual)" : "";
+    s += "<br>Uptime: " + uptimeStr();
 
-    s += "<hr><h3>Часы без интернета</h3>";
-    s += "<form action='/get_uart'>Часы: <input type='number' name='" + String(PARAM_HOUR) + "' min='0' max='23' placeholder='HH' style='width:60px'>";
-    s += " Минуты: <input type='number' name='" + String(PARAM_MINUTE) + "' min='0' max='59' placeholder='MM' style='width:60px'>";
-    s += "<input type='submit' value='Уставить время'></form><br>";
-    s += "<small>После установки время ведётся от millis() до перезагрузки.</small><br>";
+    s += "<hr><h3>Wi-Fi STA (home network, для NTP)</h3>";
+    s += "<form action='/get_uart'>SSID: <input type='text' name='wifi_ssid' style='width:140px'>";
+    s += " Pass: <input type='password' name='wifi_pass' style='width:140px'>";
+    s += "<input type='submit' value='Connect STA'></form><br>";
+    s += "<small>STA: ";
+    if (gStaState == 2)      s += "connected, IP " + WiFi.localIP().toString();
+    else if (gStaState == 1) s += "connecting...";
+    else if (gStaState == 3)     s += "connect FAILED (" + gStaSsid + ") — проверь пароль";
+    else if (gStaSsid.length()) s += "not connected (" + gStaSsid + ")";
+    else                     s += "not configured";
+    s += "</small><br>";
 
-    s += "<hr><h3>Сброс конфигурации</h3>";
-    s += "<form action='/reset_eeprom' onsubmit=\"return confirm('Сбросить EEPROM к дефолтам и перезагрузиться?');\">";
-    s += "<input type='submit' value='СБРОС EEPROM (дефолты)'></form><br>";
-    s += "<small>Возвращает ssid/pass/bot_password/token к заводским значениям.</small><br>";
+    s += "<hr><h3>Day/Night status</h3>";
+    uint32_t vn2 = virtualNow();
+    if (vn2) {
+      struct tm lt; time_t t = (time_t)vn2; localtime_r(&t, &lt);
+      bool schedDay = (lt.tm_hour >= DAY_HOUR_START && lt.tm_hour < NIGHT_HOUR_START);
+      s += "Schedule now: " + String(schedDay ? "DAY" : "NIGHT");
+      uint16_t yd = (uint16_t)lt.tm_yday;
+      s += "<br>Applied today: ";
+      if (gDayAppliedYday == yd)         s += "DAY (flag set)";
+      else if (gNightAppliedYday == yd)  s += "NIGHT (flag set)";
+      else                               s += "none yet";
+    } else {
+      s += "Schedule now: — (no time set)";
+    }
+    String lr = gScenarioResult; lr.replace("\n", "<br>");
+    s += "<br>Last command: "; s += lr.length() ? lr : "(none)";
+    s += "<br><small>Flags reset on date change; manual DAY/NIGHT sets them too.</small>";
 
-    s += "<hr><h3>Инвертор PI30</h3>";
-    s += "<form action='/get_uart'><input type='submit' name='" + String(PARAM_DAY) + "' value='DAY (POP02+PCP03)'></form><br>";
-    s += "<form action='/get_uart'><input type='submit' name='" + String(PARAM_NIGHT) + "' value='NIGHT (POP00+PCP00)'></form><br>";
-    s += "<form action='/get_uart'>Команда: <input type='text' name='" + String(PARAM_RAWCMD) + "' placeholder='например POP00'><input type='submit' value='Send'></form><br>";
+    s += "<hr><h3>Clock (drives DAY/NIGHT schedule)</h3>";
+    s += "<form action='/get_uart'>Clock: <input type='number' name='" + String(PARAM_HOUR) + "' min='0' max='23' placeholder='HH' style='width:60px'>";
+    s += " Minutes: <input type='number' name='" + String(PARAM_MINUTE) + "' min='0' max='59' placeholder='MM' style='width:60px'>";
+    s += "<input type='submit' value='Set time'></form><br>";
+    s += "<small>Auto-check every 5 min: QPIRI vs time norm — DAY 6:00-22:00 (POP02+PCP03), NIGHT 22:00-6:00 (POP00+PCP03 SNU). MUCHGC отключён в сценарии. ";
+    s += "При несоответствии — ОДНА попытка переключения, без повторов (v1.5).</small><br>";
 
+    s += "<hr><h3>Voltronic PI30 inverter (ASCII protocol, 2400 baud)</h3>";
+    s += "<form action='/get_uart'><input type='submit' name='" + String(PARAM_DAY) + "' value='DAY now (POP02 SBU + PCP03)'></form><br>";
+    s += "<form action='/get_uart'><input type='submit' name='" + String(PARAM_NIGHT) + "' value='NIGHT now (POP00 + PCP03 SNU)'></form><br>";
+    s += "<small>Manual override: авто-контроль исправит несоответствие при ближайшей проверке (≤5 мин).</small><br>";
+    s += "<form action='/voltronic_status'><input type='submit' value='Voltronic status (QPIGS: grid/load/bat/SOC/temp)'></form><br>";
+    s += "<small>Last inverter reply: ";
+    s += gLastInvRaw.length() ? (gLastInvRaw + " @ " + gLastInvRawAt)
+                              : "(none — кнопка не нажималась или ответа не было)";
+    s += "</small><br>";
+    s += "<form action='/get_uart'>Max grid charge current (A, menu 11): ";
+    s += "<input type='number' name='" + String(PARAM_MUCHGC) + "' min='0' max='999' placeholder='e.g. 20' style='width:80px'>";
+    s += "<input type='submit' value='Set MUCHGC'></form><br>";
+    s += "<small>MUCHGCxxx — макс. ток заряда от сети (амперы, 3 цифры с нулями). Общий лимит солнце+сеть — MNCHGCxxx (п.02) через поле команды ниже.</small><br>";
+    s += "<form action='/get_uart'>Command: <input type='text' name='" + String(PARAM_RAWCMD) + "' placeholder='e.g. QPIRI, QPIGS, MNCHGC030' style='width:220px'><input type='submit' value='Send'></form><br>";
+
+    // последние результаты (показываются 5 минут)
+    if (gScenarioResult.length() > 0 && (uint32_t)(millis() - gScenarioResultMs) < 300000UL) {
+      s += "<hr><b>Last scenario:</b><br>";
+      String tmp = gScenarioResult;
+      tmp.replace("\n", "<br>");
+      s += tmp;
+    }
+    if (gStatusResult.length() > 0 && (uint32_t)(millis() - gStatusResultMs) < 300000UL) {
+      s += "<hr><b>Last voltronic status:</b><br>";
+      String tmp = gStatusResult;
+      tmp.replace("\n", "<br>");
+      s += tmp;
+    }
+    if (gRawCmdResult.length() > 0 && (uint32_t)(millis() - gRawCmdResultMs) < 300000UL) {
+      s += "<hr><b>Last raw command:</b><br>";
+      String tmp = gRawCmdResult;
+      tmp.replace("\n", "<br>");
+      s += tmp;
+    }
+    if (gMuchgcResult.length() > 0) {   // результат установки — до следующей смены
+      s += "<hr><b>Last grid charge current set:</b><br>";
+      String tmp = gMuchgcResult;
+      tmp.replace("\n", "<br>");
+      s += tmp;
+    }
+    s += "<hr><small>";
+#ifdef ESP8266
+    s += "Прод-режим: общий UART (USB), 2400 бод, только валидные команды; лог выключен.";
+#else
+    s += "Debug log (UART): ";
+    s += gDbg ? "ON" : "OFF";
+    s += " — toggle: /get_uart?dbg=1|0";
+#endif
+    s += " | FW v" FW_VERSION "</small>";
     s += "</body></html>";
     request->send(200, "text/html", s);
   });
@@ -567,58 +746,37 @@ void setupWebRoutes() {
   server.on("/status", HTTP_GET, [](AsyncWebServerRequest *request) {
     String s; s.reserve(300);
     s += "Heap free: "; s += String(ESP.getFreeHeap());
-    s += "<br>Mode: "; s += (int)appMode;
     uint32_t vn = virtualNow();
     s += "<br>Time: "; s += vn ? fmtLocal(vn) : String("(no time)");
     s += "<br><a href='/'>Return</a>";
     request->send(200, "text/html", s);
   });
 
-  // Форма настройки Wi-Fi / Telegram
-  server.on("/conf", HTTP_GET, [](AsyncWebServerRequest *request) {
-    String s; s.reserve(1500);
-    s += "<!DOCTYPE HTML><html><head><title>SOLAR ESP CONF</title>";
-    s += "</head><body style='font-family:sans-serif;'>";
-    s += "<h3>Настройка Wi-Fi и Telegram</h3>";
-    s += "SSID: <input type='text' name='" + String(PARAM_SSID) + "'><br>;";
-    s += "PASS: <input type='password' name='" + String(PARAM_PASS) + "'><br>;";
-    s += "BOT_PASSWORD: <input type='text' name='" + String(PARAM_BPW) + "'><br>;";
-    s += "TOKEN: <input type='text' name='" + String(PARAM_TOKEN) + "'><br>;";
-    s += "<form action='/get_uart'><input type='submit' value=Уставить></form>";
-    s += "<br><a href='/'>Return to Home Page</a>";
-    s += "</body></html>";
-    request->send(200, "text/html", s);
+  // Телеметрия Voltronic: QPIGS (сеть/нагрузка/АКБ/SOC/temp)
+  server.on("/voltronic_status", HTTP_GET, [](AsyncWebServerRequest *request) {
+    // исполнение в loop() — блокирующий UART-обмен внутри async-обработчика
+    // роняет ESP8266; результат появится на главной странице после обновления
+    gStatusPending = true;
+    request->send(200, "text/html",
+      "<meta charset='utf-8'><body style='font-family:sans-serif;'>Voltronic status requested. "
+      "Result will appear on the home page after refresh (~10 s). "
+      "<br><a href='/'>Return</a></body>");
   });
 
-  // Обработка форм: Wi-Fi/Telegram-конфиг + команды инвертору
+  // Обработка форм: команды инвертору + ручной ввод часов
   server.on("/get_uart", HTTP_ANY, [](AsyncWebServerRequest *request) {
     String localMsg; localMsg.reserve(300);
-    bool needRestart = false;
 
-    if (request->hasParam(PARAM_SSID)) {
-      localMsg = request->getParam(PARAM_SSID)->value();
-      if (localMsg.length() > 19) { request->send(400, "text/plain", "Too long"); return; }
-      ee_write_str(SSID_ADDR, localMsg); ssid = localMsg;
-    } else if (request->hasParam(PARAM_PASS)) {
-      localMsg = request->getParam(PARAM_PASS)->value();
-      if (localMsg.length() > 19) { request->send(400, "text/plain", "Too long"); return; }
-      ee_write_str(PASS_ADDR, localMsg); pass = localMsg; needRestart = true; // применится после рестарта
-    } else if (request->hasParam(PARAM_BPW)) {
-      localMsg = request->getParam(PARAM_BPW)->value();
-      // v1.7: лимит 9 симв.! Ячейка bpwd [40..49], байт длины токена лежит на 50 —
-      // более длинная строка затрёт токен.
-      if (localMsg.length() > 9) { request->send(400, "text/plain", "Too long (max 9)"); return; }
-      ee_write_str(BOT_PASSWORD_ADDR, localMsg); bot_password = localMsg;
-    } else if (request->hasParam(PARAM_TOKEN)) {
-      localMsg = request->getParam(PARAM_TOKEN)->value();
-      if (localMsg.length() > 46) { request->send(400, "text/plain", "Too long"); return; }
-      ee_write_token(TOKEN_ADDR, localMsg); needRestart = true; // применится после рестарта
-    } else if (request->hasParam(PARAM_DAY)) {
-      String rep = applyScenario(true);
-      localMsg = "DAY done:<br>" + rep;
+    if (request->hasParam(PARAM_DAY)) {
+      // НЕ исполняем здесь — ставим задачу, loop() выполнит в безопасном
+      // CONT-контексте. Обработчик мгновенно отвечает, без блокировок.
+      DBG_PRINTLN("[web] DAY button -> queued");
+      gScenarioPending = 1;
+      localMsg = "DAY command queued (POP02+PCP03). Result will appear on this page after refresh (~10 s).";
     } else if (request->hasParam(PARAM_NIGHT)) {
-      String rep = applyScenario(false);
-      localMsg = "NIGHT done:<br>" + rep;
+      DBG_PRINTLN("[web] NIGHT button -> queued");
+      gScenarioPending = -1;
+      localMsg = "NIGHT command queued (POP00+PCP03 SNU). Result will appear on this page after refresh (~10 s).";
     } else if (request->hasParam(PARAM_HOUR) && request->hasParam(PARAM_MINUTE)) {
       int hh = request->getParam(PARAM_HOUR)->value().toInt();
       int mm = request->getParam(PARAM_MINUTE)->value().toInt();
@@ -626,267 +784,204 @@ void setupWebRoutes() {
         request->send(400, "text/plain", "Bad time: hours 0..23, minutes 0..59");
         return;
       }
-      setManualTime((uint8_t)hh, (uint8_t)mm);
-      localMsg = String("Time set manually: ") + hh + ":" + (mm < 10 ? "0" : "") + mm;
+      if (gRtcPresent) {
+        rtc.adjust(DateTime(2026, 12, 13, hh, mm, 0));
+        localMsg = String("DS1307 time set: ") + hh + ":" + (mm < 10 ? "0" : "") + mm +
+                   ". Auto DAY/NIGHT check runs every 60 s.";
+      } else {
+        setManualTime((uint8_t)hh, (uint8_t)mm);
+        localMsg = String("DS1307 not found — time set from millis(): ") + hh + ":" +
+                   (mm < 10 ? "0" : "") + mm + ". Resets on reboot.";
+        if (gNtpSynced) localMsg += " NOTE: NTP synced — NTP has priority, clock unchanged.";
+      }
+    } else if (request->hasParam(PARAM_MUCHGC)) {
+      // макс. ток заряда от сети (п.11): MUCHGCxxx, цифры = амперы
+      // (формат проверен: MUCHGC020 -> ACK; сверка — QPIRI поле [13])
+      String v = request->getParam(PARAM_MUCHGC)->value();
+      v.trim();
+      bool okDigits = v.length() > 0 && v.length() <= 3;
+      for (unsigned i = 0; okDigits && i < v.length(); i++) {
+        if (v[i] < '0' || v[i] > '9') okDigits = false;
+      }
+      long amps = okDigits ? v.toInt() : -1;
+      if (!okDigits || amps < 0 || amps > 999) {
+        localMsg = "Bad current: enter amps as digits, 0..999";
+      } else {
+        char cmd[16];
+        snprintf(cmd, sizeof(cmd), "MUCHGC%03ld", amps);
+        gMuchgcPending = cmd;   // исполнение в loop(), не в контексте веб-обработчика
+        localMsg = String("Queued: ") + cmd + " (max grid charge current = " + amps +
+                   " A).<br>Result will appear on this page after refresh (~10 s).";
+      }
     } else if (request->hasParam(PARAM_RAWCMD)) {
       localMsg = request->getParam(PARAM_RAWCMD)->value();
       localMsg.trim();
+      localMsg.toUpperCase();   // команды Voltronic — заглавные
       if (localMsg.length() == 0) {
         localMsg = "(empty command ignored)";
+      } else if (!isValidCmd(localMsg.c_str())) {
+        // прод: в линию шлются только валидные команды ([A-Z0-9.], 1..MAX_CMD_LEN)
+        localMsg = "Invalid command (allowed: A-Z, 0-9, '.', max " + String(MAX_CMD_LEN) +
+                   " chars): " + localMsg;
       } else {
-        String resp = sendInvCmd(localMsg.c_str());   // сырой ответ инвертора на страницу
-        localMsg = "Raw response:<br>" + resp;
+        // постановка в очередь для loop() вместо блокирующей отправки
+        gRawCmdPending = localMsg;
+        localMsg = "Command queued: " + localMsg +
+                   ".<br>Result will appear on this page after refresh (~10 s).";
       }
+    } else if (request->hasParam("wifi_ssid")) {
+      // сохранить STA-учётку в flash и подключиться
+      gStaSsid = request->getParam("wifi_ssid")->value();
+      gStaPass = request->hasParam("wifi_pass") ? request->getParam("wifi_pass")->value() : "";
+      EEPROM.begin(128);
+      eepromPut(STA_EEP_SSID_OFF, gStaSsid);
+      eepromPut(STA_EEP_PASS_OFF, gStaPass);
+      EEPROM.commit();
+      WiFi.begin(gStaSsid.c_str(), gStaPass.c_str());
+      gStaState = 1;
+      DBG_PRINTF("[sta] credentials saved, connecting to '%s'\n", gStaSsid.c_str());
+      localMsg = "STA credentials saved, connecting to '" + gStaSsid + "'.";
+    } else if (request->hasParam("flag")) {
+      // тестовый хук: пометить сегодняшнее переключение успешным (?flag=d|n)
+      String fv = request->getParam("flag")->value();
+      struct tm lt; time_t t = (time_t)virtualNow(); localtime_r(&t, &lt);
+      if (fv == "d") gDayAppliedYday = (uint16_t)lt.tm_yday;
+      else if (fv == "n") gNightAppliedYday = (uint16_t)lt.tm_yday;
+      localMsg = "Applied-flag set: " + fv;
+    } else if (request->hasParam("chk")) {
+      // тестовый хук: исполнить один цикл проверки немедленно
+      gCheckPending = true;
+      localMsg = "Auto-check cycle queued.";
+    } else if (request->hasParam("dbg")) {
+      // переключатель дебаг-лога через HTTP
+      gDbg = request->getParam("dbg")->value().toInt() != 0;
+      localMsg = String("Debug log ") + (gDbg ? "ON" : "OFF");
     } else {
       localMsg = "No message sent";
     }
 
     String s; s.reserve(600);
-    s += "<body style='font-family:sans-serif;'>";
+    s += "<meta charset='utf-8'><body style='font-family:sans-serif;'>";
     s += "OK: "; s += localMsg;
     s += "<br><a href='/'>Return to Home Page</a>";
     s += "</body>";
-    request->send(200, "text/html", s);
-
-    if (needRestart) { delay(100); ESP.restart(); }
-  });
-
-  // Сброс EEPROM к дефолтам + перезагрузка (применение)
-  server.on("/reset_eeprom", HTTP_GET, [](AsyncWebServerRequest *request) {
-    eeprom_init();
-    SERIAL.println("[eeprom] reset to defaults -> restart");
-    request->send(200, "text/html",
-      "<body style='font-family:sans-serif;'>EEPROM сброшен к дефолтам."
-      "<br>Перезагрузка...</body>");
-    delay(500); ESP.restart();
+    // не отправляем ответ, если клиент уже отключился (таймаут браузера)
+    AsyncClient* cl = request->client();
+    if (cl && cl->canSend()) request->send(200, "text/html", s);
   });
 
   server.onNotFound(notFound);
 }
 
-// ---------------- старт: пытаемся в сеть + Telegram ----------------
-// до MAX_TG_ATTEMPTS раз: коннект Wi-Fi (до 8 с) -> telega0() (TLS+бот).
-// Успех -> MODE_TG_ACTIVE (веб не поднимаем — экономим память).
-// Неудача -> startProvisioning(): AP SOLAR1 + веб.
-void initStartupMode() {
-  WiFi.mode(WIFI_STA);
-  WiFi.setAutoReconnect(false);
-  WiFi.setHostname("SolarEsp");
-  WiFi.begin(ssid.c_str(), pass.c_str());
-
-  for (int attempt = 1; attempt <= MAX_TG_ATTEMPTS; attempt++) {
-    uint32_t wStart = millis();
-    // ждём Wi-Fi до 8 секунд; yield() чтобы не срабатывал watchdog
-    while (WiFi.status() != WL_CONNECTED && millis() - wStart < 8000) yield();
-    wifi_flag = (WiFi.status() == WL_CONNECTED) ? 1 : 0;
-
-    if (wifi_flag && telega0()) {
-      telegramInitialized = true;
-      appMode = MODE_TG_ACTIVE;
-      tgLastConnected = millis();
-      SERIAL.println("[init] STA + Telegram OK");
-      return;
-    }
-    if (attempt < MAX_TG_ATTEMPTS) {
-      uint32_t pauseStart = millis();
-      while (millis() - pauseStart < TG_INTERVAL_MS) yield();
-    }
-  }
-  wifi_flag = 0;
-  startProvisioning();
+static void notFound(AsyncWebServerRequest *request) {
+  request->send(404, "text/plain", "Not found");
 }
 
 // ---------------- setup / loop ----------------
 void setup() {
-  SERIAL.begin(9600);                             // лог-порт
-#ifdef ESP32
-  SEERIAL.begin(INV_BAUD, SERIAL_8N1, RX1, TX1);   // аппаратный UART к PI30: 2400 8N1, пины 37/39
+#ifdef ESP8266
+  // прод: общий UART с USB — единственная скорость 2400 (Voltronic), лог выключен
+  SEERIAL.begin(INV_BAUD);
 #else
-  SEERIAL.begin(INV_BAUD);                         // ESP8266: общий Serial на 2400
+  SERIAL.begin(9600);                             // отдельный лог-порт (ESP32)
+  SEERIAL.begin(INV_BAUD);                         // Voltronic PI30: 2400 бод 8N1
 #endif
   pinMode(LED_BUILTIN, OUTPUT);
-  EEPROM.begin(130);                               // 130 байт flash-эмуляции (ячейки до адреса 96)
-  eeprom_read();                                   // загрузить конфигурацию
-  initStartupMode();                               // STA+TG или AP+веб (блокируется до результата)
+  gRtcPresent = rtc.begin();                      // проба DS1307 на 0x68
+  DBG_PRINTF("[rtc] DS1307 present=%d\n", (int)gRtcPresent);
+  startAP();                                      // AP SOLAR1 + веб (+STA если настроена)
 }
 
 void loop() {
-  // heartbeat-лог раз в 3 с: heap, режим, IP — для отладки через монитор порта
+  // heartbeat-лог раз в 3 с: heap, IP — для отладки через монитор порта
+#if DEBUG_LOG
   static uint32_t hb = 0;
   if (millis() - hb > 3000) {
     hb = millis();
-    SERIAL.printf("heap=%u mode=%u ip=", (unsigned)ESP.getFreeHeap(), (unsigned)appMode);
-    Serial.println((appMode == MODE_AP_CONFIG) ? WiFi.softAPIP().toString() : WiFi.localIP().toString());
+    DBG_PRINTF("heap=%u ip=%s time_set=%d src=%d\n",
+               (unsigned)ESP.getFreeHeap(), WiFi.softAPIP().toString().c_str(),
+               (int)manual_time_set, (int)gTimeSource);
   }
-
-  if (appMode == MODE_TG_ACTIVE) {
-    wifi_flag = (WiFi.status() == WL_CONNECTED) ? 1 : 0;
-    static bool offlineWarned = false;   // один предупреждающий лог за эпизод офлайна
-    if (wifi_flag) {
-      tgLastConnected = millis();
-      offlineWarned = false;
-    } else if (tgLastConnected && (millis() - tgLastConnected > TG_OFFLINE_RESET_MS)) {
-      // v1.4: БЕЗ рестарта — не зацикливаемся, просто продолжаем работу
-      if (!offlineWarned) {
-        offlineWarned = true;
-        Serial.println("[TG] offline >60s — continue without restart");
-      }
-    }
-    telega1();
-    checkDayNightSchedule();     // 06:00 DAY / 22:00 NIGHT по NTP-времени
-  } else {
-    wifi_flag = 0;
-  }
-  // авто-рестарт раз в 30 мин УБРАН (v1.1) — работает до первого отключения питания
-}
-
-// ---------------- Telegram: получение и обработка сообщений ----------------
-// Вызывается из loop() в MODE_TG_ACTIVE. getNewMessage() — немедленный опрос
-// (long-polling внутри AsyncTelegram2, updateInterval 5 с).
-void telega1() {
-  if (appMode != MODE_TG_ACTIVE || wifi_flag == 0) return;
-
-  TBMessage msg;
-  static uint64_t id = 0;        // id последнего сообщившего пользователя
-  static uint64_t auth_id = 0;   // id, однажды авторизовавшийся мастер-паролем
-  if (myBot.getNewMessage(msg)) {
-    id = msg.sender.id;
-    tg_now = msg.date;                       // время из сервера Telegram (интернет)
-    String message;
-    message += myBot.getBotName(); message += "\n\n";
-    message += msg.text; message += "\n"; message += String(id);
-
-    // Авторизация, два пути:
-    //   1) уже известный авторизованный id или зашитый ya_userid — доступ всегда;
-    //   2) сообщение равно bot_password или bot_master_password — тогда id
-    //      запоминается как auth_id (одноразовая выдача доступа паролем).
-    bool authed = (id == auth_id || id == ya_userid) ||
-                  (msg.text == bot_password || msg.text == String(bot_master_password));
-    if (authed && (msg.text == bot_password || msg.text == String(bot_master_password))) {
-      auth_id = id;
-    }
-
-    if (authed) {
-      // настройка Wi-Fi / Telegram из сообщений: ssid=... pass=... token=...
-      String cSsid = "", cPass = "", cBotPass = "", cToken = "";
-      bool changedWifi = parseWifiTokenCmd(msg.text, cSsid, cPass, cBotPass, cToken);
-      if (changedWifi) {
-        const uint8_t SSID_MAX  = PASS_ADDR - SSID_ADDR - 1;          // 19
-        const uint8_t PASS_MAX  = BOT_PASSWORD_ADDR - PASS_ADDR - 1;   // 19
-        if (cSsid.length() > SSID_MAX) cSsid.remove(SSID_MAX);
-        if (cPass.length() > PASS_MAX) cPass.remove(PASS_MAX);
-        if (cSsid.length() > 0)   { ee_write_str(SSID_ADDR, cSsid);   ssid  = cSsid; }
-        if (cPass.length() > 0)   { ee_write_str(PASS_ADDR, cPass);    pass  = cPass; }
-        if (cBotPass.length() > 0){ ee_write_str(BOT_PASSWORD_ADDR, cBotPass); bot_password = cBotPass; }
-        if (cToken.length() > 0)  { ee_write_token(TOKEN_ADDR, cToken); }
-
-        String reply = "Saved: ";
-        if (cSsid.length())   reply += "ssid=" + cSsid + " ";
-        if (cPass.length())   reply += "pass=*** ";
-        if (cBotPass.length())reply += "bpass=*** ";
-        if (cToken.length())  reply += "token=***";
-        myBot.sendMessage(msg, reply);
-        SERIAL.println("[cfg] wifi/token changed -> restart");
-        delay(200); ESP.restart();
-      }
-
-      // ручное применение сценариев DAY/NIGHT (вне расписания, с повторами до ACK)
-      if (msg.text == "day" || msg.text == "d") {
-        String rep = applyScenario(true);
-        myBot.sendMessage(msg, String("[DAY] @ ") + fmtLocal(tg_now) + "\n" + rep);
-      }
-      if (msg.text == "night" || msg.text == "n") {
-        String rep = applyScenario(false);
-        myBot.sendMessage(msg, String("[NIGHT] @ ") + fmtLocal(tg_now) + "\n" + rep);
-      }
-
-      // отображаем часы
-      if (msg.text == "time" || msg.text == "clock") {
-        myBot.sendMessage(msg, String("Time: ") + fmtLocal(tg_now) + "   " + uptimeStr());
-      }
-
-      // справка
-      if (msg.text == "/help" || msg.text.length() == 0) {
-        String help = "/help: ssid=... pass=... token=... — настройка\n"
-                      "day / night — сценарии DAY(POP02+PCP03)/NIGHT(POP00+PCP00)\n"
-                      "time — время\n"
-                      "любая другая команда (напр. POP00, QPI, MUCHGC030) —\n"
-                      "  отправка инвертору с авто-CRC, ответ сырой строкой";
-        myBot.sendMessage(msg, help);
-      }
-      // ЛЮБАЯ другая строка — произвольная команда инвертору; в TG летит сырой ответ.
-      // Фильтры: >=2 символа, без пробелов и '=' — чтобы случайный текст/команды
-      // вида key=value не улетали на инвертор.
-      else if (msg.text.length() >= 2 && msg.text.indexOf(' ') < 0 && msg.text.indexOf('=') < 0) {
-        String resp = sendInvCmd(msg.text.c_str());
-        myBot.sendMessage(msg, String("[raw] ") + msg.text + "\n" + resp);
-      }
-    } else {
-      SERIAL.println("FU (unauthorized)");
-    }
-  }
-}
-
-// ---------------- Telegram: подключение (одноразово при старте) ----------------
-// Возвращает true, если бот ответил на тестовый запрос.
-// Побочный эффект: стартует NTP — источник реального времени для расписания.
-bool telega0() {
-  if (wifi_flag == 0 || appMode != MODE_TRY_TG) return false;
-  Serial.println("\nStarting TelegramBot...");
-  if (!ntpStarted) { ntpStart(); ntpStarted = true; }   // время из интернета (NTP), один раз
-
-#ifdef ESP32
-  #if USE_CLIENTSSL == false
-    client.setCACert(telegram_cert);
-  #endif
-#else
-  client.setSession(&session);
-  client.setTrustAnchors(&cert);
-  client.setBufferSizes(1024, 1024);
 #endif
 
-  myBot.setUpdateTime(5000);          // интервал long-polling getUpdates, мс
-  myBot.setTelegramToken(token);      // токен из EEPROM (или дефолт из кода)
-  bool tgOk = myBot.begin();          // тестовый запрос к api.telegram.org
-  Serial.print("\nTest Telegram connection... ");
-  Serial.println(tgOk ? "OK" : "NOK");
-  if (tgOk) {
-    char welcome_msg[128];
-    snprintf(welcome_msg, sizeof(welcome_msg), "SOLAR BOT @%s online\n/help — команды", myBot.getBotName());
-    myBot.sendTo(ya_userid, welcome_msg);
+  // DAY/NIGHT-задача из веб-кнопки — исполняем здесь, в loop() (CONT)
+  if (gScenarioPending != 0) {
+    bool day = (gScenarioPending > 0);
+    gScenarioPending = 0;
+    DBG_PRINTLN(day ? "[web] DAY queued -> execute" : "[web] NIGHT queued -> execute");
+    String rep = applyScenario(day);   // одна попытка (v1.5)
+    uint32_t now = virtualNow();
+    gScenarioResult = String(day ? "DAY @ " : "NIGHT @ ") + fmtLocal(now) + "\n" + rep;
+    gScenarioResultMs = millis();
   }
-  return tgOk;
-}
 
-// Разбор конфиг-строк из сообщения Telegram: "ssid=...", "pass=...",
-// "bpass="/"botpassword"/"bp"=..., "token=...". Строки можно слать несколько,
-// по одной на строку (разделитель '\n').
-// Возвращает true, если хотя бы одно поле распознано (нужен рестарт для применения).
-static bool parseWifiTokenCmd(const String& text,
-                              String& outSsid, String& outPass,
-                              String& outBotPass, String& outToken) {
-  bool changed = false;
-  int start = 0;
-  for (int i = 0; i <= text.length(); i++) {
-    if (i == text.length() || text[i] == '\n') {
-      String line = text.substring(start, i);
-      start = i + 1;
-      int eq = line.indexOf('=');
-      if (eq <= 0) continue;
-      String key = line.substring(0, eq);
-      key.trim();   key.toLowerCase();
-      String val = line.substring(eq + 1);
-      if (val.length() == 0) continue;
-      if (key == "ssid") { outSsid = val; changed = true; }
-      else if (key == "pass") { outPass = val; changed = true; }
-      else if (key == "bpass" || key == "botpassword" || key == "bp") {
-        // v1.7: обрезка до 9 симв. — лимит ячейки BOT_PASSWORD_ADDR [40..49],
-        // иначе запись затрёт байт длины токена на адресе 50.
-        int blen = min((int)val.length(), 9);
-        outBotPass = val.substring(0, blen); changed = true;
-      }
-      else if (key == "token") { outToken = val; changed = true; }
-    }
+  // телеметрия QPIGS из веб — исполняем здесь (CONT), результат на главной
+  if (gStatusPending) {
+    gStatusPending = false;
+    DBG_PRINTLN("[web] voltronic status queued -> execute");
+    String rep = voltronicStatusText();
+    uint32_t now = virtualNow();
+    gStatusResult = "Voltronic status @ " + fmtLocal(now) + "\n" + rep;
+    gStatusResultMs = millis();
   }
-  return changed;
+
+  // текстовая команда из веб — исполняем здесь (CONT), результат на главной
+  if (gRawCmdPending.length() > 0) {
+    String cmdText = gRawCmdPending;
+    gRawCmdPending = "";
+    DBG_PRINTF("[web] rawcmd queued -> execute: %s\n", cmdText.c_str());
+    static uint8_t buf[RESPONSE_BUFFER_MAX];
+    size_t n = sendVoltronicRaw(cmdText.c_str(), buf, sizeof(buf));
+    String resp = (n == 0) ? "TIMEOUT" : printableOf(buf, n);
+    uint32_t now = virtualNow();
+    gRawCmdResult = "[raw] " + cmdText + " @ " + fmtLocal(now) + "\n" + resp;
+    gRawCmdResultMs = millis();
+  }
+
+  // макс. ток заряда от сети из веб — исполняем здесь (CONT), результат на главной
+  if (gMuchgcPending.length() > 0) {
+    String cmdText = gMuchgcPending;
+    gMuchgcPending = "";
+    DBG_PRINTF("[web] muchgc queued -> execute: %s\n", cmdText.c_str());
+    String resp;
+    sendInvCmd(cmdText.c_str(), resp);
+    uint32_t now = virtualNow();
+    gMuchgcResult = "[MUCHGC] @ " + fmtLocal(now) + "\n" + resp;
+  }
+
+  // отслеживание статуса STA
+  static int lastSta = -1;
+  wl_status_t st = WiFi.status();
+  if (st == WL_CONNECTED && gStaState != 2) {
+    gStaState = 2;
+    DBG_PRINTF("[sta] connected, IP=%s\n", WiFi.localIP().toString().c_str());
+    // интернет есть — поднимаем SNTP один раз
+    if (!gNtpStarted) {
+      gNtpStarted = true;
+      configTime(TZ_OFFSET_SEC, 0, "pool.ntp.org", "time.google.com");
+      DBG_PRINTLN("[ntp] SNTP started (pool.ntp.org, time.google.com)");
+    }
+  } else if ((st == WL_CONNECT_FAILED || st == WL_CONNECTION_LOST) && gStaState != 3) {
+    gStaState = 3;   // явный фейл (неверный пароль / нет сети)
+    DBG_PRINTLN("[sta] connect failed");
+  } else if (st != WL_CONNECTED && gStaState == 2) {
+    gStaState = 3;
+    DBG_PRINTLN("[sta] link lost");
+  }
+
+  // защёлка NTP-синхронизации (до синхры time(NULL) ~ 1970)
+  if (!gNtpSynced && time(NULL) > 1500000000UL) {
+    gNtpSynced = true;
+    DBG_PRINTLN("[ntp] synced — time source locked to NTP");
+  }
+
+  // принудительный цикл проверки из web (?chk=1)
+  if (gCheckPending) { gCheckPending = false; checkDayNightByTime(); }
+
+  // контроль по часам с тактом 60 с (первый цикл — через 60 с после старта)
+  static uint32_t lastCheckMs = 0;
+  if ((uint32_t)(millis() - lastCheckMs) >= CHECK_INTERVAL_MS) {
+    lastCheckMs = millis();
+    checkDayNightByTime();
+  }
 }
