@@ -5,6 +5,12 @@
   INV-ModbusV1.20.xlsx — тот же класс инверторов, что POWLAND ISolar-SMS).
 
   ================== ЛОГ ИЗМЕНЕНИЙ ==================
+  v2.1 2026-12-25 — Только веб-тексты и комментарии (логика не менялась):
+      подписи кнопок DAY/NIGHT, подсказка часов, заголовок страницы и футер
+      приведены к Modbus-реальности v2.0 (GPB/PGB+PNG/OPV+ток 4105 вместо
+      устаревших POP/PCP/MUCHGC); "каждые 60 с" -> "каждые 5 мин"; футер
+      ESP8266: 9600 бод (было "2400"). FW_VERSION=2.1.
+
   v2.0 2026-12-24 21:00 — СМЕНА ПРОТОКОЛА: Voltronic ASCII (2400 бод) ->
       Modbus RTU (JSDSolar/ICAura-класс). 9600 8N1, slave=1; чтение 0x03, запись 0x10.
       DAY   = reg4102=0 (GPB) + reg4104=0 (PNG) + reg4105=2A;
@@ -169,7 +175,7 @@ static volatile bool gDbg = true;
   #define DBG_PRINTLN(x)   do {} while (0)
 #endif
 
-#define FW_VERSION "2.0"
+#define FW_VERSION "2.1"
 
 // Modbus RTU: скорость и адрес slave — как у ICAura/JSDSolar (Growatt тоже 9600/1)
 const long INV_BAUD = 9600;
@@ -243,7 +249,7 @@ AsyncWebServer server(80);
 const char* PARAM_DAY    = "day";
 const char* PARAM_NIGHT  = "night";
 const char* PARAM_RAWCMD = "rawcmd";
-const char* PARAM_MUCHGC = "muchgc";    // AC charging current (амперы, reg 4105)
+const char* PARAM_MUCHGC = "muchgc";    // AC charging current (амперы, reg 4105); имя поля унаследовано от v1.x — не менять без правки формы
 const char* PARAM_HOUR   = "hour";
 const char* PARAM_MINUTE = "minute";
 
@@ -679,7 +685,7 @@ void setupWebRoutes() {
     s += "<meta charset='utf-8'>";
     s += "<meta name='viewport' content='width=device-width, initial-scale=1'>";
     s += "</head><body style='font-family:sans-serif;'>";
-    s += "<h2>Solar Voltronic Control (time-based)</h2>";
+    s += "<h2>POWLAND ISolar-SMS Control (Modbus RTU, time-based)</h2>";
 
     IPAddress ip = WiFi.softAPIP();
     s += "WiFi IP: "; s += ip[0]; s += '.'; s += ip[1]; s += '.'; s += ip[2]; s += '.'; s += ip[3];
@@ -726,12 +732,12 @@ void setupWebRoutes() {
     s += "<form action='/get_uart'>Clock: <input type='number' name='" + String(PARAM_HOUR) + "' min='0' max='23' placeholder='HH' style='width:60px'>";
     s += " Minutes: <input type='number' name='" + String(PARAM_MINUTE) + "' min='0' max='59' placeholder='MM' style='width:60px'>";
     s += "<input type='submit' value='Set time'></form><br>";
-    s += "<small>Auto-check every 5 min: QPIRI vs time norm — DAY 6:00-22:00 (POP02+PCP03), NIGHT 22:00-6:00 (POP00+PCP03 SNU). MUCHGC отключён в сценарии. ";
+    s += "<small>Auto-check every 5 min: reg 4102/4104/4105 vs time norm — DAY 6:00-22:00 (GPB+PNG, 2A), NIGHT 22:00-6:00 (PGB+OPV, 40A). ";
     s += "При несоответствии — ОДНА попытка переключения, без повторов (v1.5).</small><br>";
 
     s += "<hr><h3>Inverter (Modbus RTU, JSDSolar/ICAura class, 9600 8N1)</h3>";
-    s += "<form action='/get_uart'><input type='submit' name='" + String(PARAM_DAY) + "' value='DAY now (POP02 SBU + PCP03)'></form><br>";
-    s += "<form action='/get_uart'><input type='submit' name='" + String(PARAM_NIGHT) + "' value='NIGHT now (POP00 + PCP03 SNU)'></form><br>";
+    s += "<form action='/get_uart'><input type='submit' name='" + String(PARAM_DAY) + "' value='DAY now (4102=GPB, 4104=PNG, 4105=2A)'></form><br>";
+    s += "<form action='/get_uart'><input type='submit' name='" + String(PARAM_NIGHT) + "' value='NIGHT now (4102=PGB, 4104=OPV, 4105=40A)'></form><br>";
     s += "<small>Manual override: авто-контроль исправит несоответствие при ближайшей проверке (≤5 мин).</small><br>";
     s += "<form action='/voltronic_status'><input type='submit' value='Status (grid/load/battery/SOC)'></form><br>";
     s += "<small>Last inverter reply: ";
@@ -740,7 +746,7 @@ void setupWebRoutes() {
     s += "</small><br>";
     s += "<form action='/get_uart'>AC charging current (A, reg 4105): ";
     s += "<input type='number' name='" + String(PARAM_MUCHGC) + "' min='0' max='999' placeholder='e.g. 20' style='width:80px'>";
-    s += "<input type='submit' value='Set MUCHGC'></form><br>";
+    s += "<input type='submit' value='Set AC charge current'></form><br>";
     s += "<small>Регистр 4105 — AC charging current (2–120 A). Через поле команды можно писать любые регистры: 'w 4102 1'.</small><br>";
     s += "<form action='/get_uart'>Command: <input type='text' name='" + String(PARAM_RAWCMD) + "' placeholder='r 4102 4 / w 4102 0 (hex)' style='width:220px'><input type='submit' value='Send'></form><br>";
 
@@ -771,7 +777,7 @@ void setupWebRoutes() {
     }
     s += "<hr><small>";
 #ifdef ESP8266
-    s += "Прод-режим: общий UART (USB), 2400 бод, только валидные команды; лог выключен.";
+    s += "Прод-режим: общий UART (USB), 9600 бод, только валидные команды; лог выключен.";
 #else
     s += "Debug log (UART): ";
     s += gDbg ? "ON" : "OFF";
@@ -827,7 +833,7 @@ void setupWebRoutes() {
       if (gRtcPresent) {
         rtc.adjust(DateTime(2026, 12, 13, hh, mm, 0));
         localMsg = String("DS1307 time set: ") + hh + ":" + (mm < 10 ? "0" : "") + mm +
-                   ". Auto DAY/NIGHT check runs every 60 s.";
+                   ". Auto-check runs every 5 min.";
       } else {
         setManualTime((uint8_t)hh, (uint8_t)mm);
         localMsg = String("DS1307 not found — time set from millis(): ") + hh + ":" +
@@ -1010,7 +1016,7 @@ void loop() {
   // принудительный цикл проверки из web (?chk=1)
   if (gCheckPending) { gCheckPending = false; checkDayNightByTime(); }
 
-  // контроль по часам с тактом 60 с (первый цикл — через 60 с после старта)
+  // контроль по часам с тактом 5 мин (CHECK_INTERVAL_MS; первый цикл — сразу после старта)
   static uint32_t lastCheckMs = 0;
   if ((uint32_t)(millis() - lastCheckMs) >= CHECK_INTERVAL_MS) {
     lastCheckMs = millis();
