@@ -5,6 +5,11 @@
   INV-ModbusV1.20.xlsx — тот же класс инверторов, что POWLAND ISolar-SMS).
 
   ================== ЛОГ ИЗМЕНЕНИЙ ==================
+  v2.4 2026-12-25 — ESP32/C3: Modbus-шина на АППАРАТНОМ UART1 (HardwareSerial
+      inv(1), RX=GPIO3/TX=GPIO2, 9600 8N1) вместо SoftwareSerial — стабильнее под
+      Wi-Fi; работает и на ESP32-C3 (та же обвязка MAX3232). SoftwareSerial только
+      для ESP8266. Лог: ESP32/C3 — Serial (USB/UART0), ESP8266 — общий, выкл.
+
   v2.3 2026-12-25 — Веб-блок «Экспорт в сеть (feeder)»: поле мощности в Вт +
       кнопки ON/OFF (0 Вт = выключено). Запись reg412E (0 OFF / 1 INT internal
       sampling) + reg412F (0..65 x0.1kW, 65 = 6.5kW потолок). Исполнение через очередь
@@ -139,9 +144,8 @@
   #error "Supported targets: ESP32 / ESP8266"
 #endif
 
-#ifdef ESP32
-  #include <SoftwareSerial.h>    // отдельный SoftwareSerial для инвертора
-#endif
+// SoftwareSerial нужен только на ESP8266 (там нет HardwareSerial для этой задачи);
+// на ESP32/C3 используется аппаратный UART1 (HardwareSerial inv(1)).
 #include <ESPAsyncWebServer.h>   // асинхронный веб-сервер (не блокирует loop)
 #include <EEPROM.h>              // хранение STA-учётки в flash
 
@@ -149,12 +153,13 @@
 // POWLAND ISolar-SMS: Modbus RTU 9600 8N1, slave=1; чтение 0x03, запись 0x10.
 // Док: ICAura INV-ModbusV1.20.xlsx (github.com/pr0ma/icaura).
 #ifdef ESP32
-  // ESP32: отдельный SoftwareSerial для инвертора + отдельный лог-порт Serial.
-  #define SS_RX 3        // GPIO3  -> TX преобразователя MAX3232 (проверенная обвязка)
-  #define SS_TX 2        // GPIO2  -> RX преобразователя MAX3232
-  SoftwareSerial ss(SS_RX, SS_TX);
-  #define SEERIAL ss
-  #define SERIAL Serial
+  // ESP32/C3: Modbus-шина на АППАРАТНОМ UART1 — стабильнее SoftwareSerial под Wi-Fi.
+  // RX=GPIO3 <- TX MAX3232, TX=GPIO2 -> RX MAX3232 (та же обвязка, что была для SS).
+  #define INV_RX 3
+  #define INV_TX 2
+  HardwareSerial inv(1);
+  #define SEERIAL inv
+  #define SERIAL Serial          // лог: USB-CDC (C3) / UART0
 #elif defined(ESP8266)
   // ESP8266 (прод): UART инвертора ОБЩИЙ с USB-портом (CH340 на TX/RX платы).
   // Один UART — одна скорость: 2400 бод. Лог выключен (DEBUG_LOG=0), чтобы не
@@ -187,7 +192,7 @@ static volatile bool gDbg = true;
   #define DBG_PRINTLN(x)   do {} while (0)
 #endif
 
-#define FW_VERSION "2.3"
+#define FW_VERSION "2.4"
 
 // Modbus RTU: скорость и адрес slave — как у ICAura/JSDSolar (Growatt тоже 9600/1)
 const long INV_BAUD = 9600;
@@ -980,8 +985,8 @@ void setup() {
   // прод: общий UART с USB — единственная скорость 9600 (Modbus), лог выключен
   SEERIAL.begin(INV_BAUD);
 #else
-  SERIAL.begin(115200);                           // отдельный лог-порт (ESP32)
-  SEERIAL.begin(INV_BAUD);                         // инвертор Modbus RTU: 9600 8N1
+  SERIAL.begin(115200);                           // лог-порт: USB-CDC/UART0 (ESP32/C3)
+  SEERIAL.begin(INV_BAUD, SERIAL_8N1, INV_RX, INV_TX); // UART1: Modbus RTU 9600 8N1
 #endif
   pinMode(LED_BUILTIN, OUTPUT);
   gRtcPresent = rtc.begin();                      // проба DS1307 на 0x68
