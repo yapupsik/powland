@@ -5,6 +5,13 @@
   INV-ModbusV1.20.xlsx — тот же класс инверторов, что POWLAND ISolar-SMS).
 
   ================== ЛОГ ИЗМЕНЕНИЙ ==================
+  v2.2 2026-12-25 — ИСПРАВЛЕН ФАТАЛЬНЫЙ БАГ buildWriteFrame: CRC писались в idx
+      need-2 (перетирали данные), длина была 7+2n — кадра записи уходили БЕЗ CRC
+      и без данных, инвертор отклонял ВСЕ записи (DAY/NIGHT, ток, 'w'). Теперь:
+      CRC на idx need/need+1, длина need+2, CRC по need байтам. Также: буфер
+      execUserModbusCmd 40->48 (16 регистров = 41 байт), контроль сверяет и ток
+      4105 (expCurr), версия FW 2.2.
+
   v2.1 2026-12-25 — Только веб-тексты и комментарии (логика не менялась):
       подписи кнопок DAY/NIGHT, подсказка часов, заголовок страницы и футер
       приведены к Modbus-реальности v2.0 (GPB/PGB+PNG/OPV+ток 4105 вместо
@@ -175,7 +182,7 @@ static volatile bool gDbg = true;
   #define DBG_PRINTLN(x)   do {} while (0)
 #endif
 
-#define FW_VERSION "2.1"
+#define FW_VERSION "2.2"
 
 // Modbus RTU: скорость и адрес slave — как у ICAura/JSDSolar (Growatt тоже 9600/1)
 const long INV_BAUD = 9600;
@@ -348,16 +355,18 @@ static size_t buildReadFrame(uint16_t addr, uint16_t cnt, uint8_t* pkt) {
 // Собирает кадр записи (0x10): slave, addr, values[]. Возвращает длину или 0.
 static size_t buildWriteFrame(uint16_t addr, const uint16_t* vals, size_t n, uint8_t* pkt) {
   if (n == 0 || n > MAX_REG_CNT) return 0;
+  // Полная длина: header(7) + data(2n) + CRC(2) = 9+2n; буфер должен вмещать всё
   size_t need = 7 + 2 * n;
-  if (need > RESPONSE_BUFFER_MAX) return 0;
+  if (need + 2 > RESPONSE_BUFFER_MAX) return 0;
   pkt[0] = MODBUS_SLAVE; pkt[1] = 0x10;
   pkt[2] = addr >> 8;    pkt[3] = addr & 0xFF;
   pkt[4] = n >> 8;       pkt[5] = n & 0xFF;
   pkt[6] = (uint8_t)(2 * n);
   for (size_t i = 0; i < n; i++) { pkt[7 + 2*i] = vals[i] >> 8; pkt[8 + 2*i] = vals[i] & 0xFF; }
-  uint16_t crc = modbusCRC(pkt, need - 2);
-  pkt[need - 2] = crc & 0xFF; pkt[need - 1] = crc >> 8;
-  return need;
+  uint16_t crc = modbusCRC(pkt, need);            // CRC по header+data
+  pkt[need]     = crc & 0xFF;                     // CRC lo, hi — ПОСЛЕ данных
+  pkt[need + 1] = crc >> 8;
+  return need + 2;                                // полная длина кадра
 }
 
 // Разбирает ответ чтения (0x03) в значения регистров int16. Возвращает число
@@ -592,10 +601,11 @@ static void checkDayNightByTime() {
              lt.tm_hour, lt.tm_min, day ? "DAY" : "NIGHT", expPrio, expCprio, expCurr,
              curPrio, curCprio, curr);
 
-  if (curPrio == expPrio && curCprio == expCprio) {
+  if (curPrio == expPrio && curCprio == expCprio && curr == expCurr) {
     DBG_PRINTLN("[check] settings match — nothing to do");
     return;
   }
+  // (v2.2: сверяем и ток 4105 — ручное изменение тока больше не «залипает»)
 
   DBG_PRINTLN("[check] MISMATCH -> one switch attempt");
   String rep = applyScenario(day);   // ОДНА попытка: следующий контроль через 5 мин
@@ -642,7 +652,7 @@ static String execUserModbusCmd(const String& cmdIn) {
     uint16_t vals[MAX_REG_CNT]; size_t nv = 0;
     for (int i = 1; i < nt && nv < MAX_REG_CNT; i++) vals[nv++] = (uint16_t)strtoul(toks[i].c_str(), NULL, 0);
     if (nv == 0) return "no values";
-    uint8_t pkt[40];
+    uint8_t pkt[48];                              // максимум 7+2*16+2 = 41 байт
     size_t len = buildWriteFrame(addr, vals, nv, pkt);
     if (!len) return "too many values";
     char label[32]; snprintf(label, sizeof(label), "WRITE 0x%04X x%u", addr, (unsigned)nv);
