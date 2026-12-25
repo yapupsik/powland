@@ -5,6 +5,11 @@
   INV-ModbusV1.20.xlsx — тот же класс инверторов, что POWLAND ISolar-SMS).
 
   ================== ЛОГ ИЗМЕНЕНИЙ ==================
+  v2.3 2026-12-25 — Веб-блок «Экспорт в сеть (feeder)»: поле мощности в Вт +
+      кнопки ON/OFF (0 Вт = выключено). Запись reg412E (0 OFF / 1 INT internal
+      sampling) + reg412F (0..65 x0.1kW, 65 = 6.5kW потолок). Исполнение через очередь
+      gFeederPending в loop(). Карта: WF_UserSet INV-ModbusV1.20.xlsx.
+
   v2.2 2026-12-25 — ИСПРАВЛЕН ФАТАЛЬНЫЙ БАГ buildWriteFrame: CRC писались в idx
       need-2 (перетирали данные), длина была 7+2n — кадра записи уходили БЕЗ CRC
       и без данных, инвертор отклонял ВСЕ записи (DAY/NIGHT, ток, 'w'). Теперь:
@@ -182,7 +187,7 @@ static volatile bool gDbg = true;
   #define DBG_PRINTLN(x)   do {} while (0)
 #endif
 
-#define FW_VERSION "2.2"
+#define FW_VERSION "2.3"
 
 // Modbus RTU: скорость и адрес slave — как у ICAura/JSDSolar (Growatt тоже 9600/1)
 const long INV_BAUD = 9600;
@@ -221,7 +226,14 @@ uint32_t gStatusResultMs = 0;
 String gRawCmdPending = "";             // непустой = поставлен в очередь текстовая команда
 String gMuchgcPending = "";             // непустой = в очереди "w 4105 <амперы>" (AC charge current)
 String gMuchgcResult = "";              // результат последней установки — показывается до следующей смены
+// Feeder (экспорт в сеть): регистры 412E enable / 412F power x0.1kW.
+// gFeederPending = "off" | "watts:<N>" — исполнение в loop()
+static String gFeederPending = "";
+static String gFeederResult = "";
+uint32_t gFeederResultMs = 0;
+
 volatile bool gCheckPending = false;    // принудительный цикл проверки (?chk=1)
+
 // флаги удачного переключения (сутки года, когда применено успешно)
 static uint16_t gDayAppliedYday   = 0xFFFF;
 static uint16_t gNightAppliedYday = 0xFFFF;
@@ -257,6 +269,9 @@ const char* PARAM_DAY    = "day";
 const char* PARAM_NIGHT  = "night";
 const char* PARAM_RAWCMD = "rawcmd";
 const char* PARAM_MUCHGC = "muchgc";    // AC charging current (амперы, reg 4105); имя поля унаследовано от v1.x — не менять без правки формы
+const char* PARAM_FEEDER_ON   = "feeder_on";
+const char* PARAM_FEEDER_OFF  = "feeder_off";
+const char* PARAM_FEEDER_W    = "feeder_w";  // мощность экспорта, Вт (0..6500)
 const char* PARAM_HOUR   = "hour";
 const char* PARAM_MINUTE = "minute";
 
@@ -758,6 +773,13 @@ void setupWebRoutes() {
     s += "<input type='number' name='" + String(PARAM_MUCHGC) + "' min='0' max='999' placeholder='e.g. 20' style='width:80px'>";
     s += "<input type='submit' value='Set AC charge current'></form><br>";
     s += "<small>Регистр 4105 — AC charging current (2–120 A). Через поле команды можно писать любые регистры: 'w 4102 1'.</small><br>";
+    // Экспорт в сеть (feeder): 412E enable + 412F power x0.1kW (0..65)
+    s += "<hr><h3>Экспорт в сеть (feeder)</h3>";
+    s += "<form action='/get_uart'>Мощность экспорта, Вт (0 = выключено): ";
+    s += "<input type='number' name='" + String(PARAM_FEEDER_W) + "' min='0' max='6500' step='100' placeholder='e.g. 2000' style='width:90px'>";
+    s += "<input type='submit' name='" + String(PARAM_FEEDER_ON) + "' value='Применить'>";
+    s += "<input type='submit' name='" + String(PARAM_FEEDER_OFF) + "' value='Выключить'></form><br>";
+    s += "<small>reg412E: 0=OFF / 1=INT (внутренний замер); reg412F: 0..65 x0.1kW (0..6.5kW). Значение 0 = экспорт полностью выключен.</small><br>";
     s += "<form action='/get_uart'>Command: <input type='text' name='" + String(PARAM_RAWCMD) + "' placeholder='r 4102 4 / w 4102 0 (hex)' style='width:220px'><input type='submit' value='Send'></form><br>";
 
     // последние результаты (показываются 5 минут)
@@ -776,6 +798,12 @@ void setupWebRoutes() {
     if (gRawCmdResult.length() > 0 && (uint32_t)(millis() - gRawCmdResultMs) < 300000UL) {
       s += "<hr><b>Last raw command:</b><br>";
       String tmp = gRawCmdResult;
+      tmp.replace("\n", "<br>");
+      s += tmp;
+    }
+    if (gFeederResult.length() > 0) {
+      s += "<hr><b>Last feeder set:</b><br>";
+      String tmp = gFeederResult;
       tmp.replace("\n", "<br>");
       s += tmp;
     }
@@ -865,6 +893,25 @@ void setupWebRoutes() {
         gMuchgcPending = String("w 4105 ") + amps;   // исполнение в loop()
         localMsg = String("Queued: write 0x4105 = ") + amps +
                    " A (AC charging current).<br>Result will appear on this page after refresh (~10 s).";
+      }
+    } else if (request->hasParam(PARAM_FEEDER_OFF)) {
+      // Экспорт полностью выключен: 412F=0, 412E=0 (OFF)
+      gFeederPending = "off";
+      localMsg = "Feeder OFF queued (412F=0, 412E=0). Result after refresh.";
+    } else if (request->hasParam(PARAM_FEEDER_W)) {
+      // Мощность экспорта: 0..6500 Вт -> reg412F = Вт/100 (x0.1kW, 0..65)
+      String v = request->getParam(PARAM_FEEDER_W)->value();
+      v.trim();
+      bool okDigits = v.length() > 0 && v.length() <= 4;
+      for (unsigned i = 0; okDigits && i < v.length(); i++) {
+        if (v[i] < '0' || v[i] > '9') okDigits = false;
+      }
+      long watts = okDigits ? v.toInt() : -1;
+      if (!okDigits || watts < 0 || watts > 6500) {
+        localMsg = "Bad feeder power: enter watts as digits, 0..6500";
+      } else {
+        gFeederPending = "watts:" + String(watts);
+        localMsg = String("Feeder queued: ") + watts + " W (412E=1 INT, 412F=" + (watts / 100) + "). Result after refresh.";
       }
     } else if (request->hasParam(PARAM_RAWCMD)) {
       localMsg = request->getParam(PARAM_RAWCMD)->value();
@@ -995,6 +1042,27 @@ void loop() {
     String resp = execUserModbusCmd(cmdText);
     uint32_t now = virtualNow();
     gMuchgcResult = "[AC charge] @ " + fmtLocal(now) + "\n" + resp;
+  }
+
+  // Feeder из веб — исполнение здесь (CONT): 412E enable, затем 412F power
+  if (gFeederPending.length() > 0) {
+    String task = gFeederPending;
+    gFeederPending = "";
+    DBG_PRINTF("[web] feeder queued -> execute: %s\n", task.c_str());
+    uint32_t enVal = 0, pwVal = 0;
+    String label;
+    if (task == "off") { label = "OFF"; }   // 412E=0, 412F=0 — экспорт выключен
+    else { long w = task.substring(6).toInt(); pwVal = w / 100; enVal = 1; label = String(w) + "W"; }
+    String lastResp;
+    bool ok1 = sendInvCmd(0x412F, (uint16_t)pwVal, lastResp);
+    safeDelay(500);
+    bool ok2 = ok1 ? sendInvCmd(0x412E, (uint16_t)enVal, lastResp) : false;
+    bool ok = ok1 && ok2;
+    uint32_t now = virtualNow();
+    gFeederResult = String("[feeder] ") + label + " @ " + fmtLocal(now) + "\n"
+                  + (ok ? "OK: " : "FAIL: ") + "412F=" + pwVal + (ok1 ? ":ACK" : ":FAIL")
+                  + " + 412E=" + enVal + (ok2 ? ":ACK" : ":skip") + " [" + lastResp + "]";
+    gFeederResultMs = millis();
   }
 
   // отслеживание статуса STA
